@@ -157,14 +157,16 @@ project and exact root-relative path; opening one mounts Projects when necessary
 and opens that file in the real viewer/editor. A pending open survives the view
 mount, and unsaved edits still use the existing discard/save guard.
 
-### P2 — What’s new and recovery surfaces
+### P2 — What’s new and recovery surfaces — shipped
 
-OpenBot shows release notes and provider recovery guidance. RAVENBOT has
+OpenBot shows release notes and provider recovery guidance. RAVENBOT had
 diagnostics and error toasts, but no “what changed in this build” surface.
 
-**Next slice:** a small What’s New overlay backed by the changelog, and a
-recovery card for provider auth failures that links straight to the provider
-row.
+**User pain solved:** Settings → About and the command palette now open a local
+**What's New** overlay parsed from the repository changelog. Provider auth
+errors in the transcript render a recovery card that names the provider and
+opens its exact API-key row; local providers open Local AI. Other model errors
+keep the general model-settings path. No remote release feed is involved.
 
 ### P3 — UI quality gates
 
@@ -177,16 +179,16 @@ surfaces; a token lint that rejects raw color literals in components.
 
 ## Recommended next three slices
 
-1. **What's New overlay + provider recovery card** — makes a broken key
-   recoverable from the error the user actually sees.
-2. **Visual regression and token gates** — snapshot the palette, settings, chat,
+1. **Visual regression and token gates** — snapshot the palette, settings, chat,
    and office surfaces before a release.
-3. **Full-screen first-run sequence** — language choice, provider detection and
+2. **Full-screen first-run sequence** — language choice, provider detection and
    a single transition into the first office.
+3. **Undoable task starts and task templates** — make background work easy to
+   launch and reverse without hiding the ledger.
 
 ## Verification
 
 - Rust workspace: 1,310 passed, 0 failed, 17 ignored across the current suite.
-- Frontend: 1,104 passed across 162 files.
+- Frontend: 1,119 passed across 166 files.
 - `svelte-check`: 0 errors, 0 warnings.
 - Production build: clean.

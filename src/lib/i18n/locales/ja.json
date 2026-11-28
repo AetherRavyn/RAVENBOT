@@ -278,6 +278,9 @@
     "editingHint": "メッセージ編集中 — Enterで再送信、以降の応答は削除されます。Escで取消。",
     "jumpLatest": "最新へ移動",
     "configureApiKey": "設定でAPIキーを設定 (⌘,)",
+    "authRecoveryTitle": "プロバイダーの認証に失敗しました",
+    "authRecoveryBody": "{{provider}} は保存されたキーを拒否したか、キーが設定されていません。設定で更新してから再試行してください。",
+    "fixProvider": "{{provider}} を修正",
     "enclaveBadge": "ローカルハードウェア・エンクレーブ",
     "exploreTitle": "何を探索しますか？",
     "defaultBotDesc": "自律タスクの実行、コードの実行、調査の統合に対応したソブリン・デスクトップエージェント。",
@@ -2537,6 +2540,13 @@
     "browser": "ブラウザを切り替え",
     "help": "キーボードショートカット",
     "openDesc": "すべてのキーボードショートカットを表示。"
+  },
+  "whatsNew": {
+    "title": "新着情報",
+    "subtitle": "現在の RAVENBOT 変更履歴の主な内容。",
+    "version": "現在のビルド",
+    "empty": "リリースノートはまだありません。",
+    "openDesc": "このビルドで変更された内容を確認します。"
   },
   "sidePanel": {
     "ariaLabel": "ワークスペースパネル",

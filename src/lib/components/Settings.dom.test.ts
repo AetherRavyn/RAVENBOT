@@ -266,6 +266,7 @@ describe("Settings accessibility", () => {
   afterEach(() => {
     cleanup();
     setPaletteThemes([]);
+    localStorage.clear();
   });
 
   it("renders the provider key section without axe violations", async () => {
@@ -320,6 +321,44 @@ describe("Settings accessibility", () => {
     await fireEvent.click(card);
     expect(card.getAttribute("aria-pressed")).toBe("true");
     expect(localStorage.getItem("raven-theme")).toBe("midnight-bloom");
+  });
+
+  it("focuses the provider row requested by a recovery card", async () => {
+    localStorage.setItem("raven.settingsSection", "providers");
+    render(Settings, {
+      props: {
+        open: true,
+        onClose: vi.fn(),
+        bots: [],
+        initialSection: "providers",
+        initialProvider: "openai",
+      },
+    });
+    const card = await waitFor(() => {
+      const element = document.getElementById("provider-openai");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    expect(card.className).toContain("ring-2");
+    await waitFor(() => expect(document.activeElement).toBe(card.querySelector("input")));
+  });
+
+  it("opens the changelog-backed What's New sheet from About", async () => {
+    localStorage.setItem("raven.settingsSection", "about");
+    render(Settings, {
+      props: {
+        open: true,
+        onClose: vi.fn(),
+        bots: [],
+        initialSection: "about",
+      },
+    });
+    const button = await waitFor(() =>
+      screen.getByRole("button", { name: "What's new" }),
+    );
+    await fireEvent.click(button);
+    expect(screen.getByRole("dialog", { name: "What's new" })).toBeTruthy();
+    expect(document.body.textContent).toContain("Project files in global search");
   });
 
   it("installs the service and offers the handoff", async () => {

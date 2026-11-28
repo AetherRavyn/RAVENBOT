@@ -52,6 +52,7 @@ function props(overrides: Record<string, unknown> = {}) {
     onOpenSkills: vi.fn(),
     onToggleBrowser: vi.fn(),
     onOpenShortcuts: vi.fn(),
+    onOpenWhatsNew: vi.fn(),
     onOpenMessage: vi.fn(),
     ...overrides,
   };
@@ -103,6 +104,20 @@ describe("CommandPalette global search", () => {
     });
     await fireEvent.click(option);
     expect(onOpenShortcuts).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens What's New from the quick actions", async () => {
+    const onOpenWhatsNew = vi.fn();
+    render(CommandPalette, { props: props({ onOpenWhatsNew }) });
+    await waitFor(() => expect(document.activeElement).toBe(searchInput()));
+    await fireEvent.input(searchInput(), { target: { value: "release notes" } });
+    const option = await waitFor(() => {
+      const element = document.getElementById("palette-item-action:whats-new");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    await fireEvent.click(option);
+    expect(onOpenWhatsNew).toHaveBeenCalledTimes(1);
   });
 
   it("opens a project file from global search", async () => {

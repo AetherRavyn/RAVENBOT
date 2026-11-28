@@ -72,6 +72,7 @@
     onOpenSkills?: () => void;
     onToggleBrowser?: () => void;
     onOpenShortcuts?: () => void;
+    onOpenWhatsNew?: () => void;
     onOpenMessage?: (hit: MessageHit) => void;
   }
 
@@ -90,6 +91,7 @@
     onOpenSkills,
     onToggleBrowser,
     onOpenShortcuts,
+    onOpenWhatsNew,
     onOpenMessage,
   }: Props = $props();
 
@@ -250,6 +252,17 @@
         icon: Keyboard,
         keywords: "keyboard shortcut help keys bindings",
         run: onOpenShortcuts,
+      });
+    }
+    if (onOpenWhatsNew) {
+      actions.push({
+        key: "action:whats-new",
+        kind: "action",
+        title: t("whatsNew.title"),
+        subtitle: t("whatsNew.openDesc"),
+        icon: Sparkles,
+        keywords: "whats new release notes changelog updates",
+        run: onOpenWhatsNew,
       });
     }
     if (onNavigate) {

@@ -278,6 +278,9 @@
     "editingHint": "메시지 수정 중 — Enter로 다시 보내면 이후 응답은 삭제돼요. Esc로 취소할 수 있어요.",
     "jumpLatest": "최신으로 이동",
     "configureApiKey": "설정에서 API 키 구성 (⌘,)",
+    "authRecoveryTitle": "공급자 인증 실패",
+    "authRecoveryBody": "{{provider}}가 저장된 키를 거부했거나 키가 구성되지 않았습니다. 설정에서 업데이트한 후 다시 시도하세요.",
+    "fixProvider": "{{provider}} 수정",
     "enclaveBadge": "로컬 하드웨어 보안 영역",
     "exploreTitle": "무엇을 탐색할까요?",
     "defaultBotDesc": "자율 작업 실행, 코드 실행, 리서치 정리를 수행하는 독립형 데스크톱 에이전트예요.",
@@ -2537,6 +2540,13 @@
     "browser": "브라우저 전환",
     "help": "키보드 단축키",
     "openDesc": "모든 키보드 단축키 보기."
+  },
+  "whatsNew": {
+    "title": "새로운 기능",
+    "subtitle": "현재 RAVENBOT 변경 로그의 주요 내용입니다.",
+    "version": "현재 빌드",
+    "empty": "아직 릴리스 노트가 없습니다.",
+    "openDesc": "이 빌드에서 변경된 사항을 확인하세요."
   },
   "sidePanel": {
     "ariaLabel": "워크스페이스 패널",

@@ -278,6 +278,9 @@
     "editingHint": "Editando mensagem — Enter reenvia; as respostas posteriores são removidas. Esc cancela.",
     "jumpLatest": "Ir para a mais recente",
     "configureApiKey": "Configurar chave de API em Configurações (⌘,)",
+    "authRecoveryTitle": "Falha na autenticação do provedor",
+    "authRecoveryBody": "{{provider}} rejeitou a chave salva ou nenhuma chave está configurada. Atualize-a nas Configurações e tente novamente.",
+    "fixProvider": "Corrigir {{provider}}",
     "enclaveBadge": "Enclave de hardware local",
     "exploreTitle": "O que você gostaria de explorar?",
     "defaultBotDesc": "Agente de desktop soberano pronto para executar tarefas autônomas, executar código ou sintetizar pesquisas.",
@@ -2537,6 +2540,13 @@
     "browser": "Alternar navegador",
     "help": "Atalhos de teclado",
     "openDesc": "Mostrar todos os atalhos de teclado."
+  },
+  "whatsNew": {
+    "title": "Novidades",
+    "subtitle": "Destaques do changelog atual do RAVENBOT.",
+    "version": "Build atual",
+    "empty": "Ainda não há notas de versão.",
+    "openDesc": "Veja o que mudou nesta build."
   },
   "sidePanel": {
     "ariaLabel": "Painel do espaço de trabalho",

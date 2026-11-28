@@ -278,6 +278,9 @@
     "editingHint": "Modification du message — Entrée renvoie ; les réponses suivantes sont supprimées. Échap annule.",
     "jumpLatest": "Aller au dernier message",
     "configureApiKey": "Configurer la clé d'API dans Réglages (⌘,)",
+    "authRecoveryTitle": "Échec de l'authentification du fournisseur",
+    "authRecoveryBody": "{{provider}} a rejeté la clé enregistrée ou aucune clé n'est configurée. Modifiez-la dans les réglages, puis réessayez.",
+    "fixProvider": "Corriger {{provider}}",
     "enclaveBadge": "Enclave matérielle locale",
     "exploreTitle": "Que souhaitez-vous explorer ?",
     "defaultBotDesc": "Agent de bureau souverain, prêt à exécuter des tâches autonomes, du code ou à synthétiser des recherches.",
@@ -2537,6 +2540,13 @@
     "browser": "Afficher/masquer le navigateur",
     "help": "Raccourcis clavier",
     "openDesc": "Afficher tous les raccourcis clavier."
+  },
+  "whatsNew": {
+    "title": "Nouveautés",
+    "subtitle": "Points forts du journal des modifications RAVENBOT actuel.",
+    "version": "Build actuel",
+    "empty": "Aucune note de version pour le moment.",
+    "openDesc": "Voir ce qui a changé dans cette build."
   },
   "sidePanel": {
     "ariaLabel": "Panneau de l’espace",

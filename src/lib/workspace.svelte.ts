@@ -73,6 +73,7 @@ class Workspace {
   showPalette = $state(false);
   showSettings = $state(false);
   settingsTab = $state("keys");
+  settingsProvider = $state<string | null>(null);
   srMessage = $state("");
 
   selectedBot = $derived(this.bots.find((b: any) => b.id === this.selectedBotId));
@@ -110,8 +111,9 @@ class Workspace {
     announce("Agents");
   }
 
-  openSettings(tab = "keys") {
+  openSettings(tab = "keys", provider: string | null = null) {
     this.settingsTab = tab;
+    this.settingsProvider = provider;
     this.showSettings = true;
   }
 

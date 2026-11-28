@@ -73,6 +73,7 @@
   import ThreadComposer from "$lib/components/chat/ThreadComposer.svelte";
   import ThreadHeader from "$lib/components/chat/ThreadHeader.svelte";
   import ThreadBackdropPicker from "$lib/components/chat/ThreadBackdropPicker.svelte";
+  import ProviderRecoveryCard from "$lib/components/ProviderRecoveryCard.svelte";
   import ThreadBackdrop from "$lib/components/chat/ThreadBackdrop.svelte";
   import { loadThreadBackdrop, type ThreadBackdropState } from "$lib/chat/backdrop";
   import type { PendingApproval, PendingQuestion } from "$lib/chat/pending";
@@ -127,7 +128,6 @@
     Sparkles,
     Brain,
     AlertTriangle,
-    Key,
     Settings,
     ArrowDown,
     ChevronDown,
@@ -1719,6 +1719,16 @@
     }
   }
 
+  /** Open the exact provider row when a model error is an auth failure. */
+  function triggerOpenProviderSettings(providerId: string) {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(
+      new CustomEvent("open-settings", {
+        detail: { provider: providerId },
+      }),
+    );
+  }
+
   // Active run id (from run_started) and the run we paused (for resume).
   let activeRunId = $state<string | null>(null);
   let pausedRunId = $state<string | null>(null);
@@ -3073,28 +3083,14 @@
               }}
             >
               {#snippet errorCard()}
-                <!-- Model Configuration Required Card -->
-                <div class="rounded-2xl p-4 bg-[var(--danger-soft)] border border-[var(--danger-border)] text-[var(--text-secondary)] space-y-3 shadow-xl">
-                  <div class="flex items-center gap-2 text-[var(--danger-text)] font-bold text-xs font-mono">
-                    <AlertTriangle class="size-4 shrink-0" />
-                    <span>{t("thread.modelNeeded")}</span>
-                  </div>
-
-                  <p class="text-xs text-[var(--text-secondary)] leading-relaxed font-sans">
-                    {rawContent.replace("⚠️ **Model Error:** ", "")}
-                  </p>
-
-                  <div class="pt-1 flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      class="h-8 gap-1.5 text-xs bg-[var(--brand)] hover:bg-[var(--brand-hover)] text-[var(--text-on-light)] font-medium cursor-pointer"
-                      onclick={triggerOpenSettings}
-                    >
-                      <Key class="size-3.5" />
-                      {t("thread.configureApiKey")}
-                    </Button>
-                  </div>
-                </div>
+                {@const providerId = bot?.config?.model_provider ?? ""}
+                {@const providerLabel = providerById(switcherCatalog, providerId)?.name || providerId || t("settings.providerKeys")}
+                <ProviderRecoveryCard
+                  error={rawContent}
+                  {providerId}
+                  providerName={providerLabel}
+                  onOpenSettings={triggerOpenProviderSettings}
+                />
               {/snippet}
 
 

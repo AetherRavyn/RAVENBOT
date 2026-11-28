@@ -278,6 +278,9 @@
     "editingHint": "Mesaj düzenleniyor — Enter yeniden gönderir; sonraki yanıtlar silinir. Esc iptal eder.",
     "jumpLatest": "En sona git",
     "configureApiKey": "API anahtarını Ayarlar'da yapılandır (⌘,)",
+    "authRecoveryTitle": "Sağlayıcı kimlik doğrulaması başarısız",
+    "authRecoveryBody": "{{provider}} kayıtlı anahtarı reddetti veya yapılandırılmış anahtar yok. Ayarlar'dan güncelleyin ve yeniden deneyin.",
+    "fixProvider": "{{provider}} düzelt",
     "enclaveBadge": "Yerel donanım güvenli bölgesi",
     "exploreTitle": "Neyi keşfetmek istersin?",
     "defaultBotDesc": "Otonom görevleri yürütmeye, kod çalıştırmaya ve araştırma sentezlemeye hazır egemen masaüstü ajanı.",
@@ -2537,6 +2540,13 @@
     "browser": "Tarayıcıyı aç/kapat",
     "help": "Klavye kısayolları",
     "openDesc": "Tüm klavye kısayollarını göster."
+  },
+  "whatsNew": {
+    "title": "Yenilikler",
+    "subtitle": "Geçerli RAVENBOT değişiklik günlüğünden öne çıkanlar.",
+    "version": "Geçerli derleme",
+    "empty": "Henüz sürüm notu yok.",
+    "openDesc": "Bu derlemede ne değiştiğini görün."
   },
   "sidePanel": {
     "ariaLabel": "Çalışma alanı paneli",

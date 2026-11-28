@@ -278,6 +278,9 @@
     "editingHint": "Editing message — Enter resends; later responses are removed. Esc cancels.",
     "jumpLatest": "Jump to latest",
     "configureApiKey": "Configure API Key in Settings (⌘,)",
+    "authRecoveryTitle": "Provider authentication failed",
+    "authRecoveryBody": "{{provider}} rejected the saved key or no key is configured. Update it in Settings, then retry.",
+    "fixProvider": "Fix {{provider}}",
     "enclaveBadge": "Local hardware enclave",
     "exploreTitle": "What would you like to explore?",
     "defaultBotDesc": "Sovereign desktop agent ready to execute autonomous tasks, run code, or synthesize research.",
@@ -2537,6 +2540,13 @@
     "browser": "Toggle browser",
     "help": "Keyboard shortcuts",
     "openDesc": "Show every keyboard shortcut."
+  },
+  "whatsNew": {
+    "title": "What's new",
+    "subtitle": "Highlights from the current RAVENBOT changelog.",
+    "version": "Current build",
+    "empty": "No release notes yet.",
+    "openDesc": "See what changed in this build."
   },
   "sidePanel": {
     "ariaLabel": "Workspace panel",

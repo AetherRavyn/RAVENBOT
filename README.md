@@ -115,7 +115,10 @@ counts and remembered collapse state, and `Shift+?` (or the command palette)
 opens the keyboard cheat sheet. The same palette searches project files by name
 and relative path, then opens the exact file in Projects without leaving the
 workspace; hidden/generated folders and symlinks are excluded and a bounded scan
-says when results were truncated.
+says when results were truncated. **Settings → About** and the command palette
+also open a local **What's New** sheet parsed from the changelog, and a provider
+authentication error in the transcript offers a recovery card that opens the
+exact provider row instead of leaving the user to hunt through Settings.
 
 Local **accounts and workspace roles** let two people share one host without
 sharing a database: each account keeps its own root, session and keychain
@@ -502,7 +505,7 @@ sandboxing, persistence, provider failure, memory retrieval, and the UI.
   plus 7 cross-tenant isolation tests, 259 runtime tests, 244 skill tests, 143
   database tests, 103 core tests, 42 vision tests, 35 memory tests, 33 MCP
   tests, and 40 remote-access tests.
-- **1,104 frontend tests** across 162 files. A gate rejects literal English
+- **1,119 frontend tests** across 166 files. A gate rejects literal English
   `aria-label` values, and axe checks cover 20+ surfaces; accessible names follow
   the selected locale.
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets`,

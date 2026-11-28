@@ -278,6 +278,9 @@
     "editingHint": "正在编辑 — Enter 重发；其后的回复会被移除。Esc 取消。",
     "jumpLatest": "跳到最新",
     "configureApiKey": "在设置中配置 API 密钥 (⌘,)",
+    "authRecoveryTitle": "提供商身份验证失败",
+    "authRecoveryBody": "{{provider}} 拒绝了已保存的密钥，或尚未配置密钥。请在设置中更新后重试。",
+    "fixProvider": "修复 {{provider}}",
     "enclaveBadge": "本地硬件隔离区",
     "exploreTitle": "你想探索什么？",
     "defaultBotDesc": "自主桌面代理，随时可执行自主任务、运行代码或综合研究。",
@@ -2537,6 +2540,13 @@
     "browser": "切换浏览器",
     "help": "键盘快捷键",
     "openDesc": "显示所有键盘快捷键。"
+  },
+  "whatsNew": {
+    "title": "新增功能",
+    "subtitle": "当前 RAVENBOT 更新日志的要点。",
+    "version": "当前构建",
+    "empty": "暂无发布说明。",
+    "openDesc": "查看此构建中的变化。"
   },
   "sidePanel": {
     "ariaLabel": "工作区面板",

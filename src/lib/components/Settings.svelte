@@ -1,6 +1,6 @@
 <script lang="ts">
   import RavenAvatar from "$lib/components/RavenAvatar.svelte";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import SimpleSelect from "$lib/components/SimpleSelect.svelte";
   import { invoke } from "@tauri-apps/api/core";
   import RunsPanel from "$lib/components/RunsPanel.svelte";
@@ -26,6 +26,7 @@
   import { t } from "$lib/i18n";
   import { openExternal } from "$lib/external";
   import ThemeLogo from "$lib/components/ThemeLogo.svelte";
+  import WhatsNew from "$lib/components/WhatsNew.svelte";
   import ConnectorCenter from "$lib/components/ConnectorCenter.svelte";
   import LocalSkillsPanel from "$lib/components/LocalSkillsPanel.svelte";
   import UsagePanel from "$lib/components/UsagePanel.svelte";
@@ -50,9 +51,10 @@
     onClose: () => void;
     bots?: any[];
     initialSection?: string;
+    initialProvider?: string | null;
   }
 
-  let { open, onClose, bots = [], initialSection = "providers" }: Props = $props();
+  let { open, onClose, bots = [], initialSection = "providers", initialProvider = null }: Props = $props();
 
   // Provider catalog (single source of truth)
   let catalog = $state<CatalogProvider[]>(getCachedCatalog() || []);
@@ -139,6 +141,30 @@
     })(),
   );
   let lastInitialSection = "";
+  let focusProvider = $state<string | null>(null);
+  let showWhatsNew = $state(false);
+
+  $effect(() => {
+    if (!open) showWhatsNew = false;
+  });
+
+  $effect(() => {
+    const provider = initialProvider?.trim() || "";
+    if (!open || !provider) {
+      focusProvider = null;
+      return;
+    }
+    focusProvider = provider;
+    searchQuery = "";
+    const ready = catalog.some((item) => item.id === provider);
+    if (!ready) return;
+    void tick().then(() => {
+      const card = document.getElementById(`provider-${provider}`);
+      if (!card) return;
+      card.scrollIntoView?.({ block: "center" });
+      card.querySelector<HTMLInputElement>("input")?.focus();
+    });
+  });
 
   function selectSection(id: string) {
     activeSection = id;
@@ -1789,7 +1815,7 @@
               {#each filteredProviders.filter((p) => p.id !== "ollama" && p.id !== "local") as ps (ps.id)}
                 {@const st = ui[ps.id] || defaultUi()}
                 {@const connected = hasKey(ps.id)}
-                <div class="rounded-2xl border p-4 transition-all hover:shadow-lg {connected ? 'border-success/30 bg-success/10' : 'border-[var(--hairline)] bg-card/60'}">
+                <div id={`provider-${ps.id}`} class="rounded-2xl border p-4 transition-all hover:shadow-lg {focusProvider === ps.id ? 'ring-2 ring-[var(--brand)] border-[var(--brand)]' : connected ? 'border-success/30 bg-success/10' : 'border-[var(--hairline)] bg-card/60'}">
                   <div class="flex items-start justify-between mb-3">
                     <div class="flex items-center gap-2">
                       <span class="text-lg">{ps.icon}</span>
@@ -3574,6 +3600,10 @@
               <h3 class="text-xl font-bold text-[var(--text-primary)]">{currentTheme.brand.brandTitle}{currentTheme.brand.brandAccent}</h3>
               <p class="text-sm text-[var(--text-tertiary)] mt-1">{currentTheme.brand.tagline}</p>
               <p class="text-xs text-[var(--text-muted)] font-mono mt-2">v0.2.0 · {t("settings.sovereignOs")}</p>
+              <Button size="sm" variant="outline" class="mt-4 gap-1.5" onclick={() => (showWhatsNew = true)}>
+                <Sparkles class="size-3.5" />
+                {t("whatsNew.title")}
+              </Button>
             </div>
             <div class="grid grid-cols-4 gap-3">
               <div class="p-3 rounded-xl bg-[var(--brand-soft)] border border-[var(--brand)]/25 text-center">
@@ -3603,4 +3633,5 @@
     </div>
   </div>
 </div>
+<WhatsNew open={showWhatsNew} onClose={() => (showWhatsNew = false)} />
 {/if}

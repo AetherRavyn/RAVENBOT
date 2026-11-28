@@ -216,6 +216,19 @@ describe("workspace navigation", () => {
     expect(workspace.showSettings).toBe(true);
   });
 
+  it("routes provider recovery to the exact settings section", async () => {
+    const { getByLabelText } = render(Workspace);
+    await waitFor(() => expect(getByLabelText("Offices")).toBeTruthy());
+    window.dispatchEvent(new CustomEvent("open-settings", { detail: { provider: "openai" } }));
+    expect(workspace.showSettings).toBe(true);
+    expect(workspace.settingsTab).toBe("providers");
+    expect(workspace.settingsProvider).toBe("openai");
+
+    window.dispatchEvent(new CustomEvent("open-settings", { detail: { provider: "ollama" } }));
+    expect(workspace.settingsTab).toBe("local");
+    expect(workspace.settingsProvider).toBe("ollama");
+  });
+
   it("keeps the open browser panel stable while switching office and agent", async () => {
     render(Workspace);
     sidePanel.select("browser");

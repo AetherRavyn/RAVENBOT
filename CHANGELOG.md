@@ -4,6 +4,20 @@ All notable changes to RAVENBOT are documented here.
 
 ## Unreleased
 
+### What's New and provider recovery
+
+- **Local release notes.** Settings → About and the command palette open a
+  **What's New** overlay parsed from the repository changelog at build time. It
+  renders the current release section as plain text; there is no remote feed or
+  HTML injection.
+- **Exact provider recovery.** A persisted model error now uses a dedicated
+  recovery card. Authentication failures name the provider and open its exact
+  API-key row (or Local AI for Ollama/local), with the row highlighted and its
+  key input focused. Other model failures keep the general settings path.
+- **Tests.** Changelog parsing/fingerprints, failure classification, the recovery
+  card callback, Settings provider focus, What's New rendering/close, and the
+  palette action; all twelve locales carry the new copy.
+
 ### Project files in global search
 
 - **A Files tab in the command palette.** The palette now searches configured

@@ -140,6 +140,22 @@ appears after a delay:
    the chat says to open RAVENBOT and that `answer <id> <text>` is refused.
 9. As a non-owner workspace role, confirm `submit_api_key_answer` is refused.
 
+## Manual What's New and provider-recovery check
+
+1. Open **Settings → About** and click **What's new**. Confirm the overlay shows
+   the current changelog section and closes from its button and Escape.
+2. Open the command palette, search for **release notes**, and confirm the same
+   overlay opens after the palette closes.
+3. In a test workspace, configure an agent for a cloud provider with a missing
+   or invalid key and send a message. Confirm the transcript shows **Provider
+   authentication failed**, names the provider, and offers **Fix <provider>**.
+4. Click the recovery button. Confirm Settings opens on that provider's row,
+   highlights it, and focuses its key input. Save a valid key and retry.
+5. Repeat with an Ollama agent and confirm the button opens **Local AI** instead
+   of a cloud provider row.
+6. Trigger a non-auth model error (for example a rate limit) and confirm the
+   card keeps the general **Model & API key settings** action.
+
 ## Manual global file-search check
 
 1. Configure an office and an agent with folders containing source files. Open

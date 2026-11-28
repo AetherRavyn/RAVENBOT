@@ -8,6 +8,7 @@
   import Toaster from "$lib/components/Toaster.svelte";
   import CommandPalette from "$lib/components/CommandPalette.svelte";
   import ShortcutSheet from "$lib/components/ShortcutSheet.svelte";
+  import WhatsNew from "$lib/components/WhatsNew.svelte";
   import Settings from "$lib/components/Settings.svelte";
   import Onboarding from "$lib/components/Onboarding.svelte";
   import KillSwitch from "$lib/components/KillSwitch.svelte";
@@ -46,6 +47,7 @@
   import { getStoredTheme, subscribeTheme, type ThemeDefinition } from "$lib/theme";
   import { startThemePaletteSync } from "$lib/themePalette";
   import { onProjectFileOpen } from "$lib/workspace/projectFiles";
+  import { providerSettingsSection } from "$lib/providerFailure";
   import { resolveTargetBotId } from "$lib/workspace/targetBot";
   import { needsDefaultAgentSetup } from "$lib/workspace/setup";
 
@@ -56,6 +58,7 @@
   let marketplaceOpen = $state(false);
   let showOnboarding = $state(false);
   let showShortcuts = $state(false);
+  let showWhatsNew = $state(false);
 
   function dismissOnboarding() {
     // Missing provider/agent setup reopens on the next start; a dismissal only
@@ -235,6 +238,7 @@
       workspace.showPalette = false;
       workspace.showSettings = false;
       showShortcuts = false;
+      showWhatsNew = false;
     });
 
     const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -244,7 +248,11 @@
     if (prefersReducedMotion()) document.documentElement.classList.add("reduce-motion");
     mediaQuery.addEventListener("change", handler);
 
-    const handleOpenSettings = () => workspace.openSettings("keys");
+    const handleOpenSettings = (event: Event) => {
+      const provider = String((event as CustomEvent<{ provider?: string }>).detail?.provider || "").trim();
+      const section = provider ? providerSettingsSection(provider) : "keys";
+      workspace.openSettings(section, provider || null);
+    };
     const handleOpenOnboarding = () => (showOnboarding = true);
     const onResize = () => (workspace.windowWidth = window.innerWidth);
     window.addEventListener("resize", onResize);
@@ -540,6 +548,7 @@
   onOpenSkills={openSkills}
   onToggleBrowser={() => sidePanel.toggleForSelection("browser")}
   onOpenShortcuts={() => (showShortcuts = true)}
+  onOpenWhatsNew={() => (showWhatsNew = true)}
   onOpenMessage={(hit) => {
     workspace.showPalette = false;
     workspace.selectBot(hit.bot_id);
@@ -552,16 +561,19 @@
 />
 
 <ShortcutSheet open={showShortcuts} onClose={() => (showShortcuts = false)} />
+<WhatsNew open={showWhatsNew} onClose={() => (showWhatsNew = false)} />
 
 <Settings
   open={workspace.showSettings}
   onClose={() => {
     workspace.showSettings = false;
+    workspace.settingsProvider = null;
     window.dispatchEvent(new CustomEvent("settings-closed"));
     void checkFirstRun();
   }}
   bots={workspace.bots}
   initialSection={workspace.settingsTab}
+  initialProvider={workspace.settingsProvider}
 />
 
 <SkillManager
