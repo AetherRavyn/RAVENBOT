@@ -5,6 +5,18 @@
   import { openBotColourForName, openBotUrl, parseOpenBotStyle } from "$lib/openBotAvatar";
   import { notify } from "$lib/toast";
   import { fleetActivity } from "$lib/fleetActivity.svelte";
+  import { sessionRole } from "$lib/sessionRole.svelte";
+  import { sidebarOrganization } from "$lib/sidebarOrganization.svelte";
+  import {
+    canDropInGroup,
+    customGroupId,
+    orderForSidebarPlacement,
+    sectionIdFromGroup,
+    type BuiltInSidebarGroupId,
+    type DropPosition,
+    type SidebarGroupId,
+    type SidebarSection,
+  } from "$lib/sidebarGroups";
   import { attention, awaitingBots, awaitingCount } from "$lib/attention.svelte";
   import { t, type TranslationKey } from "$lib/i18n";
   import { cn } from "$lib/utils.js";
@@ -19,6 +31,8 @@
   import AvatarPicker from "$lib/components/AvatarPicker.svelte";
   import RavenAvatar from "$lib/components/RavenAvatar.svelte";
   import AgentTemplatePicker from "$lib/components/AgentTemplatePicker.svelte";
+  import SidebarSectionDialog from "$lib/components/SidebarSectionDialog.svelte";
+  import MoveAgentDialog from "$lib/components/MoveAgentDialog.svelte";
   import { agentTemplate, type AgentTemplate, type AgentTemplateId } from "$lib/agentTemplates";
   import { drafts, threadDraftKey } from "$lib/chat/drafts";
   import {
@@ -49,6 +63,10 @@
     TriangleAlert,
     ChevronDown,
     ChevronRight,
+    FolderPlus,
+    MoreHorizontal,
+    ArrowUp,
+    ArrowDown,
   } from "@lucide/svelte";
 
   interface Props {
@@ -60,7 +78,7 @@
     onBotDeleted: (botId: string) => void;
     openSettings: () => void;
     onNewChat?: () => void;
-    onReorder?: (orderedIds: string[]) => void;
+    onReorder?: (orderedIds: string[], persist?: boolean) => void;
     onOpenSearch?: () => void;
   }
 
@@ -97,33 +115,35 @@
   let isCreating = $state(false);
   let activeActionMenuBotId = $state<string | null>(null);
 
-  // ── Contact state: pinned / hidden / unread ────────────────────────────
-  type Contact = { pinned: boolean; hidden: boolean };
-  let contacts = $state<Record<string, Contact>>({});
-  let unread = $state<Record<string, number>>({});
-  let showHidden = $state(false);
+  // ── Organization state: pinned / hidden / sections / unread ───────────
+  const contacts = $derived(sidebarOrganization.contacts);
+  const unread = $derived(sidebarOrganization.unread);
+  const sections = $derived(sidebarOrganization.sections);
+  const canOrganize = $derived(
+    sessionRole.loaded && (sessionRole.role === "owner" || sessionRole.role === "operator"),
+  );
 
-  type SidebarGroupId = "pinned" | "waiting" | "hidden" | "agents";
   type SidebarGroup = {
     id: SidebarGroupId;
-    label: TranslationKey;
+    label: TranslationKey | string;
     icon: any;
     bots: any[];
     collapsed: boolean;
+    customId?: string;
   };
   type SidebarListItem =
     | { kind: "group"; group: SidebarGroup }
-    | { kind: "bot"; bot: any };
+    | { kind: "bot"; bot: any; groupId: SidebarGroupId };
 
   const GROUP_STORE_KEY = "raven.sidebar.collapsedGroups";
-  const EMPTY_GROUPS: Record<SidebarGroupId, boolean> = {
+  const EMPTY_GROUPS: Record<BuiltInSidebarGroupId, boolean> = {
     pinned: false,
     waiting: false,
     hidden: false,
     agents: false,
   };
 
-  function loadCollapsedGroups(): Record<SidebarGroupId, boolean> {
+  function loadCollapsedGroups(): Record<BuiltInSidebarGroupId, boolean> {
     if (typeof window === "undefined") return { ...EMPTY_GROUPS };
     try {
       const raw = JSON.parse(window.localStorage.getItem(GROUP_STORE_KEY) || "{}");
@@ -138,82 +158,79 @@
     }
   }
 
-  let collapsedGroups = $state<Record<SidebarGroupId, boolean>>(loadCollapsedGroups());
+  let collapsedGroups = $state<Record<BuiltInSidebarGroupId, boolean>>(loadCollapsedGroups());
+  let sectionDialogOpen = $state(false);
+  let editingSection = $state<SidebarSection | null>(null);
+  let deletingSection = $state<SidebarSection | null>(null);
+  let movingBot = $state<any>(null);
+  let sectionActionId = $state<string | null>(null);
+  let viewerExpandedGroups = $state<Set<SidebarGroupId>>(new Set());
+
+  function groupLabel(group: SidebarGroup): string {
+    return group.customId ? group.label : t(group.label as TranslationKey);
+  }
 
   function toggleGroup(id: SidebarGroupId) {
-    collapsedGroups = { ...collapsedGroups, [id]: !collapsedGroups[id] };
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(GROUP_STORE_KEY, JSON.stringify(collapsedGroups));
-    }
-  }
-
-  async function loadContacts() {
-    try {
-      const rows = (await invoke<any[]>("list_bot_contacts")) || [];
-      const map: Record<string, Contact> = {};
-      for (const row of rows) {
-        map[row.bot_id] = { pinned: Boolean(row.pinned), hidden: Boolean(row.hidden) };
+    const sectionId = sectionIdFromGroup(id);
+    if (sectionId) {
+      const section = sections.find((item) => item.id === sectionId);
+      if (!canOrganize) {
+        const next = new Set(viewerExpandedGroups);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        viewerExpandedGroups = next;
+        return;
       }
-      contacts = map;
-    } catch (e) {
-      console.error("Failed to load contacts:", e);
+      if (section) {
+        void sidebarOrganization.setSectionCollapsed(sectionId, !section.collapsed).catch((error) => {
+          notify(t("sidebar.sectionUpdateFailed", { error: String(error) }), "error");
+        });
+      }
+      return;
     }
-  }
-
-  async function loadUnread() {
+    const builtIn = id as BuiltInSidebarGroupId;
+    const previous = collapsedGroups;
+    collapsedGroups = { ...collapsedGroups, [builtIn]: !collapsedGroups[builtIn] };
     try {
-      unread = (await invoke<Record<string, number>>("get_unread_counts")) || {};
-    } catch (e) {
-      console.error("Failed to load unread counts:", e);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(GROUP_STORE_KEY, JSON.stringify(collapsedGroups));
+      }
+    } catch (error) {
+      collapsedGroups = previous;
+      notify(t("sidebar.collapseFailed", { error: String(error) }), "error");
     }
-  }
-
-  async function refreshContacts() {
-    await Promise.all([loadContacts(), loadUnread()]);
   }
 
   onMount(() => {
-    refreshContacts();
-    const onBotsChanged = () => refreshContacts();
-    // New assistant messages → refresh badges (unless this bot is open).
-    const onStream = (e: Event) => {
-      const kind = (e as CustomEvent)?.detail?.kind;
-      if (kind === "done" || kind === "status") loadUnread();
-    };
-    window.addEventListener("bots-changed", onBotsChanged);
-    window.addEventListener("agent-stream", onStream);
-    return () => {
-      window.removeEventListener("bots-changed", onBotsChanged);
-      window.removeEventListener("agent-stream", onStream);
-    };
+    void sidebarOrganization.start();
+    return () => sidebarOrganization.stop();
   });
 
   async function togglePinned(botId: string) {
+    if (!canOrganize) return;
     const next = !contacts[botId]?.pinned;
-    contacts = { ...contacts, [botId]: { pinned: next, hidden: contacts[botId]?.hidden ?? false } };
     try {
-      await invoke("set_bot_pinned", { botId, pinned: next });
-    } catch (e) {
-      console.error("Failed to pin bot:", e);
+      await sidebarOrganization.setPinned(botId, next);
+    } catch (error) {
+      notify(t("sidebar.organizationFailed", { error: String(error) }), "error");
     }
   }
 
   async function toggleHidden(botId: string) {
+    if (!canOrganize) return;
     const next = !contacts[botId]?.hidden;
-    contacts = { ...contacts, [botId]: { pinned: contacts[botId]?.pinned ?? false, hidden: next } };
     try {
-      await invoke("set_bot_hidden", { botId, hidden: next });
-    } catch (e) {
-      console.error("Failed to hide bot:", e);
+      await sidebarOrganization.setHidden(botId, next);
+    } catch (error) {
+      notify(t("sidebar.organizationFailed", { error: String(error) }), "error");
     }
   }
 
   async function markRead(botId: string) {
-    unread = { ...unread, [botId]: 0 };
     try {
-      await invoke("mark_bot_read", { botId });
-    } catch (e) {
-      console.error("Failed to mark read:", e);
+      await sidebarOrganization.markRead(botId);
+    } catch (error) {
+      console.error("Failed to mark read:", error);
     }
   }
 
@@ -222,7 +239,7 @@
       const copy = await invoke<any>("duplicate_bot", { botId });
       onBotCreated(copy);
       notify(t("sidebar.duplicated", { name: copy.name }), "success");
-      await refreshContacts();
+      await sidebarOrganization.refresh();
     } catch (e) {
       console.error("Failed to duplicate bot:", e);
     }
@@ -230,26 +247,103 @@
 
   function selectBot(botId: string) {
     onSelectBot(botId);
-    if (unread[botId]) markRead(botId);
+    if (unread[botId] && canOrganize) markRead(botId);
   }
 
-  // ── Drag-reorder (manual sidebar order, persisted via reorder_bots) ────
+  // ── Cross-group drag ───────────────────────────────────────────────────
   let dragId = $state<string | null>(null);
   let dragOverId = $state<string | null>(null);
-
-  function commitDrop(targetId: string) {
-    if (!dragId || dragId === targetId) return;
-    const visible = renderedBots.map((b) => b.id as string);
-    const from = visible.indexOf(dragId);
-    const to = visible.indexOf(targetId);
-    if (from < 0 || to < 0) return;
-    visible.splice(to, 0, ...visible.splice(from, 1));
-    onReorder?.(visible);
-  }
+  let dragOverGroupId = $state<SidebarGroupId | null>(null);
+  let dropPosition = $state<DropPosition>("end");
+  let movingBotId = $state<string | null>(null);
+  const canDrag = $derived(canOrganize && !searchQuery.trim() && !showOnlyWaiting);
 
   function endDrag() {
     dragId = null;
     dragOverId = null;
+    dragOverGroupId = null;
+    dropPosition = "end";
+  }
+
+  function dropAllowed(groupId: SidebarGroupId): boolean {
+    if (!dragId) return false;
+    const sourceGroup = sidebarOrganization.groupFor(dragId, awaitingIds);
+    return canDropInGroup(groupId, sourceGroup, awaitingIds.has(dragId));
+  }
+
+  async function placeBot(
+    botId: string,
+    targetGroupId: SidebarGroupId,
+    targetBotId: string | null,
+    position: DropPosition,
+  ) {
+    if (!canOrganize || movingBotId) return;
+    const sourceGroupId = sidebarOrganization.groupFor(botId, awaitingIds);
+    if (botId === targetBotId || !canDropInGroup(targetGroupId, sourceGroupId, awaitingIds.has(botId))) {
+      if (!canDropInGroup(targetGroupId, sourceGroupId, awaitingIds.has(botId))) {
+        notify(t("sidebar.waitingMoveHint"), "info");
+      }
+      return;
+    }
+    const targetGroup = groupedFleet.find((group) => group.id === targetGroupId);
+    const members = (targetGroup?.bots.map((bot) => bot.id as string) ?? [])
+      .filter((id) => id !== botId);
+    let beforeBotId: string | null = null;
+    if (targetBotId) {
+      const index = members.indexOf(targetBotId);
+      if (index >= 0) {
+        beforeBotId = position === "before" ? targetBotId : (members[index + 1] ?? null);
+      }
+    }
+    const allIds = bots.map((bot) => bot.id as string);
+    const customTarget = targetGroupId.startsWith("custom:");
+    const ordered = customTarget
+      ? null
+      : orderForSidebarPlacement(allIds, botId, beforeBotId);
+    movingBotId = botId;
+    if (ordered) onReorder?.(ordered, false);
+    try {
+      await sidebarOrganization.moveBot(botId, targetGroupId, beforeBotId);
+    } catch (error) {
+      if (ordered) onReorder?.(allIds, false);
+      notify(t("sidebar.moveFailed", { error: String(error) }), "error");
+    } finally {
+      movingBotId = null;
+      endDrag();
+    }
+  }
+
+  function commitDrop(targetGroupId: SidebarGroupId, targetBotId: string | null, position: DropPosition) {
+    if (!dragId) return;
+    void placeBot(dragId, targetGroupId, targetBotId, position);
+  }
+
+  async function moveFromDialog(groupId: SidebarGroupId) {
+    if (!movingBot) return;
+    const botId = movingBot.id as string;
+    movingBot = null;
+    await placeBot(botId, groupId, null, "end");
+  }
+
+  function groupPosition(botId: string): { groupId: SidebarGroupId; index: number; count: number } {
+    const groupId = sidebarOrganization.groupFor(botId, awaitingIds);
+    const members = groupedFleet.find((group) => group.id === groupId)?.bots ?? [];
+    return { groupId, index: members.findIndex((bot) => bot.id === botId), count: members.length };
+  }
+
+  function canReorderBot(botId: string, direction: -1 | 1): boolean {
+    if (!canDrag) return false;
+    const { groupId, index, count } = groupPosition(botId);
+    return groupId !== "waiting" && index >= 0 && index + direction >= 0 && index + direction < count;
+  }
+
+  function moveBotBy(botId: string, direction: -1 | 1) {
+    if (!canReorderBot(botId, direction)) return;
+    const { groupId, index } = groupPosition(botId);
+    const members = groupedFleet.find((group) => group.id === groupId)?.bots ?? [];
+    const target = members[index + direction];
+    if (!target) return;
+    void placeBot(botId, groupId, target.id, direction === -1 ? "before" : "after");
   }
 
   let awaitingIds = $derived(awaitingBots(attention.items));
@@ -261,65 +355,69 @@
     if (awaitingTotal === 0 && showOnlyWaiting) showOnlyWaiting = false;
   });
 
-  let filteredBots = $derived(
-    bots
-      .filter((bot) => {
-        const matchesSearch =
-          bot.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          (bot.description && bot.description.toLowerCase().includes(searchQuery.toLowerCase()));
-        // The filter must use the live attention store, not the persisted
-        // bot.status column: after a reload a parked run can be `idle` in the
-        // database while its approval card is still open.
-        const matchesFilter = !showOnlyWaiting || awaitingIds.has(bot.id);
-        const matchesHidden = showHidden || !contacts[bot.id]?.hidden;
-        return matchesSearch && matchesFilter && matchesHidden;
-      })
-      .sort((a, b) => {
-        const ap = contacts[a.id]?.pinned ? 1 : 0;
-        const bp = contacts[b.id]?.pinned ? 1 : 0;
-        if (ap !== bp) return bp - ap;
-        return 0;
-      })
-  );
+  let filteredBots = $derived.by(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return bots.filter((bot) => {
+      const matchesSearch = !query ||
+        bot.name.toLowerCase().includes(query) ||
+        (bot.description && bot.description.toLowerCase().includes(query));
+      // The filter must use the live attention store, not the persisted
+      // bot.status column: after a reload a parked run can be `idle` in the
+      // database while its approval card is still open.
+      const matchesFilter = !showOnlyWaiting || awaitingIds.has(bot.id);
+      const matchesHidden = sidebarOrganization.showHidden || !contacts[bot.id]?.hidden;
+      return matchesSearch && matchesFilter && matchesHidden;
+    });
+  });
 
   /**
-   * Grouped projection of the visible fleet.
-   *
-   * Pinned and waiting rows are pulled out so a dozen idle agents cannot bury
-   * one that needs a person; hidden rows only exist while the hidden toggle is
-   * on. The groups are disjoint — a pinned waiting agent appears in Pinned, not
-   * twice — and a search expands collapsed groups so a match is never hidden
-   * behind a closed heading.
+   * Groups stay disjoint: Hidden > Pinned > Waiting > custom > Agents. Custom
+   * membership is remembered under pin/wait overlays. Empty custom sections
+   * remain visible, and built-in drop targets appear while dragging.
    */
   let groupedFleet = $derived.by<SidebarGroup[]>(() => {
-    const buckets: Record<SidebarGroupId, any[]> = {
-      pinned: [],
-      waiting: [],
-      hidden: [],
-      agents: [],
-    };
+    const buckets: Record<string, any[]> = {};
     for (const bot of filteredBots) {
-      if (contacts[bot.id]?.hidden) buckets.hidden.push(bot);
-      else if (contacts[bot.id]?.pinned) buckets.pinned.push(bot);
-      else if (awaitingIds.has(bot.id)) buckets.waiting.push(bot);
-      else buckets.agents.push(bot);
+      const groupId = sidebarOrganization.groupFor(bot.id, awaitingIds);
+      (buckets[groupId] ??= []).push(bot);
+    }
+    for (const section of sections) {
+      const id = customGroupId(section.id);
+      buckets[id] ??= [];
+      buckets[id].sort((a, b) =>
+        (contacts[a.id]?.sectionOrder ?? 0) - (contacts[b.id]?.sectionOrder ?? 0),
+      );
     }
     const definitions: Array<{
       id: SidebarGroupId;
-      label: TranslationKey;
+      label: TranslationKey | string;
       icon: any;
+      customId?: string;
+      collapsed: boolean;
     }> = [
-      { id: "pinned", label: "sidebar.groupPinned", icon: Pin },
-      { id: "waiting", label: "sidebar.groupWaiting", icon: AlertCircle },
-      { id: "hidden", label: "sidebar.groupHidden", icon: EyeOff },
-      { id: "agents", label: "sidebar.groupAgents", icon: Bot },
+      { id: "pinned", label: "sidebar.groupPinned", icon: Pin, collapsed: collapsedGroups.pinned },
+      { id: "waiting", label: "sidebar.groupWaiting", icon: AlertCircle, collapsed: collapsedGroups.waiting },
+      ...sections.map((section) => ({
+        id: customGroupId(section.id),
+        label: section.name,
+        icon: Layers,
+        customId: section.id,
+        collapsed: section.collapsed,
+      })),
+      { id: "hidden", label: "sidebar.groupHidden", icon: EyeOff, collapsed: collapsedGroups.hidden },
+      { id: "agents", label: "sidebar.groupAgents", icon: Bot, collapsed: collapsedGroups.agents },
     ];
     return definitions
-      .filter((definition) => buckets[definition.id].length > 0)
+      .filter((definition) =>
+        Boolean(definition.customId) || (buckets[definition.id]?.length ?? 0) > 0 || Boolean(dragId),
+      )
       .map((definition) => ({
         ...definition,
-        bots: buckets[definition.id],
-        collapsed: collapsedGroups[definition.id] && !searchQuery.trim(),
+        bots: buckets[definition.id] ?? [],
+        collapsed:
+          definition.collapsed &&
+          !searchQuery.trim() &&
+          !(!canOrganize && viewerExpandedGroups.has(definition.id)),
       }));
   });
 
@@ -328,12 +426,8 @@
       { kind: "group" as const, group },
       ...(group.collapsed
         ? []
-        : group.bots.map((bot) => ({ kind: "bot" as const, bot }))),
+        : group.bots.map((bot) => ({ kind: "bot" as const, bot, groupId: group.id }))),
     ]),
-  );
-
-  let renderedBots = $derived(
-    sidebarItems.flatMap((item) => (item.kind === "bot" ? [item.bot] : [])),
   );
 
   function applyAgentTemplate(template: AgentTemplate) {
@@ -369,6 +463,7 @@
         drafts.saveNow(threadDraftKey(bot.id, null), t(template.firstPromptKey));
       }
       onBotCreated(bot);
+      void sidebarOrganization.refresh();
       showCreateModal = false;
       newBotName = "";
       newBotDescription = "";
@@ -380,6 +475,35 @@
       console.error("Failed to create bot:", e);
     } finally {
       isCreating = false;
+    }
+  }
+
+  async function saveSection(name: string) {
+    try {
+      if (editingSection) {
+        await sidebarOrganization.renameSection(editingSection.id, name);
+        notify(t("sidebar.sectionRenamed"), "success");
+      } else {
+        await sidebarOrganization.createSection(name);
+        notify(t("sidebar.sectionCreated"), "success");
+      }
+      sectionDialogOpen = false;
+      editingSection = null;
+    } catch (error) {
+      notify(t("sidebar.sectionUpdateFailed", { error: String(error) }), "error");
+      throw error;
+    }
+  }
+
+  async function confirmDeleteSection() {
+    if (!deletingSection) return;
+    const name = deletingSection.name;
+    try {
+      await sidebarOrganization.deleteSection(deletingSection.id);
+      deletingSection = null;
+      notify(t("sidebar.sectionDeleted", { name }), "success");
+    } catch (error) {
+      notify(t("sidebar.sectionUpdateFailed", { error: String(error) }), "error");
     }
   }
 
@@ -401,7 +525,7 @@
   }
 </script>
 
-<svelte:window onclick={() => (activeActionMenuBotId = null)} />
+<svelte:window onclick={() => { activeActionMenuBotId = null; sectionActionId = null; }} />
 
 <div class="flex flex-col h-full overflow-hidden select-none">
   <!-- New Chat Action Button (Grok Signature) -->
@@ -447,13 +571,26 @@
       </button>
       <button
         type="button"
-        class="icon-btn size-7 border border-[var(--hairline)] bg-[var(--surface-2)] {showHidden ? 'text-[var(--brand-text)] border-[var(--brand)]' : ''}"
-        aria-label={showHidden ? t("sidebar.hideHiddenTip") : t("sidebar.showHiddenTip")}
-        aria-pressed={showHidden}
-        onclick={() => (showHidden = !showHidden)}
-        title={showHidden ? t("sidebar.hideHiddenTip") : t("sidebar.showHiddenTip")}
+        class="icon-btn size-7 border border-[var(--hairline)] bg-[var(--surface-2)]"
+        aria-label={t("sidebar.newSection")}
+        title={sections.length >= 20 ? t("sidebar.sectionLimit", { max: "20" }) : t("sidebar.newSection")}
+        disabled={!canOrganize || sections.length >= 20}
+        onclick={() => {
+          editingSection = null;
+          sectionDialogOpen = true;
+        }}
       >
-        {#if showHidden}<Eye class="size-3.5" />{:else}<EyeOff class="size-3.5" />{/if}
+        <FolderPlus class="size-3.5" />
+      </button>
+      <button
+        type="button"
+        class="icon-btn size-7 border border-[var(--hairline)] bg-[var(--surface-2)] {sidebarOrganization.showHidden ? 'text-[var(--brand-text)] border-[var(--brand)]' : ''}"
+        aria-label={sidebarOrganization.showHidden ? t("sidebar.hideHiddenTip") : t("sidebar.showHiddenTip")}
+        aria-pressed={sidebarOrganization.showHidden}
+        onclick={() => (sidebarOrganization.showHidden = !sidebarOrganization.showHidden)}
+        title={sidebarOrganization.showHidden ? t("sidebar.hideHiddenTip") : t("sidebar.showHiddenTip")}
+      >
+        {#if sidebarOrganization.showHidden}<Eye class="size-3.5" />{:else}<EyeOff class="size-3.5" />{/if}
       </button>
       <button
         type="button"
@@ -522,36 +659,94 @@
       {#if item.kind === "group"}
         {@const group = item.group}
         {@const GroupIcon = group.icon}
-        <button
-          type="button"
-          class="mt-2 flex w-full items-center gap-1.5 rounded-md px-1 py-1 text-left text-[var(--text-muted)] hover:bg-[var(--surface-1)] hover:text-[var(--text-secondary)] cursor-pointer first:mt-0"
-          aria-expanded={!group.collapsed}
-          aria-label={`${t(group.label)} · ${group.bots.length}`}
-          onclick={() => toggleGroup(group.id)}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="group/heading relative mt-2 flex items-center rounded-md first:mt-0 {dragOverGroupId === group.id && !dragOverId ? 'bg-[var(--brand-soft)] ring-1 ring-[var(--brand)]/40' : ''}"
+          data-group-id={group.id}
+          ondragover={(event) => {
+            if (!canDrag || !dropAllowed(group.id)) return;
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+            dragOverGroupId = group.id;
+            dragOverId = null;
+            dropPosition = "end";
+          }}
+          ondragleave={(event) => {
+            if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node)) {
+              if (dragOverGroupId === group.id) dragOverGroupId = null;
+            }
+          }}
+          ondrop={(event) => {
+            event.preventDefault();
+            commitDrop(group.id, null, "end");
+            endDrag();
+          }}
         >
-          {#if group.collapsed}
-            <ChevronRight class="size-3 shrink-0" />
-          {:else}
-            <ChevronDown class="size-3 shrink-0" />
+          <button
+            type="button"
+            class="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left text-[var(--text-muted)] hover:bg-[var(--surface-1)] hover:text-[var(--text-secondary)] cursor-pointer"
+            aria-expanded={!group.collapsed}
+            aria-label={`${groupLabel(group)} · ${group.bots.length}`}
+            onclick={() => toggleGroup(group.id)}
+          >
+            {#if group.collapsed}
+              <ChevronRight class="size-3 shrink-0" />
+            {:else}
+              <ChevronDown class="size-3 shrink-0" />
+            {/if}
+            <GroupIcon class="size-3 shrink-0" />
+            <span class="truncate text-[11px] font-bold uppercase tracking-wider">{groupLabel(group)}</span>
+            <span class="ml-auto rounded-full border border-[var(--hairline)] bg-[var(--surface-2)] px-1.5 py-px font-mono text-[11px]">
+              {group.bots.length}
+            </span>
+          </button>
+          {#if group.customId && canOrganize}
+            <button
+              type="button"
+              class="flex size-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] cursor-pointer"
+              aria-label={t("sidebar.sectionOptions", { name: groupLabel(group) })}
+              aria-haspopup="true"
+              aria-expanded={sectionActionId === group.customId}
+              onclick={(event) => {
+                event.stopPropagation();
+                sectionActionId = sectionActionId === group.customId ? null : group.customId!;
+              }}
+            >
+              <MoreHorizontal class="size-3.5" />
+            </button>
           {/if}
-          <GroupIcon class="size-3 shrink-0" />
-          <span class="text-[11px] font-bold uppercase tracking-wider">{t(group.label)}</span>
-          <span class="ml-auto rounded-full border border-[var(--hairline)] bg-[var(--surface-2)] px-1.5 py-px font-mono text-[11px]">
-            {group.bots.length}
-          </span>
-        </button>
+          {#if group.customId && sectionActionId === group.customId}
+            <div class="absolute right-0 top-7 z-40 w-40 rounded-xl border border-[var(--hairline-strong)] bg-[var(--surface-1)] p-1 shadow-xl">
+              <button type="button" class="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-3)] cursor-pointer" onclick={() => { editingSection = sections.find((section) => section.id === group.customId) ?? null; sectionDialogOpen = true; sectionActionId = null; }}>
+                {t("sidebar.renameSection")}
+              </button>
+              <button type="button" class="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--danger-text)] hover:bg-[var(--danger-soft)] cursor-pointer" onclick={() => { deletingSection = sections.find((section) => section.id === group.customId) ?? null; sectionActionId = null; }}>
+                {t("sidebar.deleteSection")}
+              </button>
+            </div>
+          {/if}
+          {#if dragOverGroupId === group.id && !dragOverId}
+            <span class="pointer-events-none absolute -bottom-1 left-1 right-1 h-0.5 rounded-full bg-[var(--brand)]"></span>
+            <span class="pointer-events-none absolute right-1 top-1 text-[11px] font-semibold text-[var(--brand-text)]">{t("sidebar.dropHere")}</span>
+          {/if}
+        </div>
       {:else}
       {@const bot = item.bot}
       {@const isSelected = selectedBotId === bot.id}
       {@const statusTheme = getStatusTheme(bot.status)}
       {@const awaiting = awaitingIds.has(bot.id)}
       {@const activity = awaiting ? "attention" : fleetActivity.get(bot.id)}
-      <!-- Drag is a pointer-only affordance; the row's button child keeps keyboard access. -->
+      <!-- Pointer drag is mirrored by the keyboard-accessible Move to section dialog. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="relative group/item"
-        draggable="true"
+        data-bot-id={bot.id}
+        draggable={canDrag && movingBotId !== bot.id}
         ondragstart={(e) => {
+          if (!canDrag) {
+            e.preventDefault();
+            return;
+          }
           dragId = bot.id;
           if (e.dataTransfer) {
             e.dataTransfer.effectAllowed = "move";
@@ -559,9 +754,12 @@
           }
         }}
         ondragover={(e) => {
-          if (!dragId) return;
+          if (!canDrag || !dropAllowed(item.groupId)) return;
           e.preventDefault();
           if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+          const bounds = e.currentTarget.getBoundingClientRect();
+          dropPosition = e.clientY < bounds.top + bounds.height / 2 ? "before" : "after";
+          dragOverGroupId = item.groupId;
           if (dragId !== bot.id) dragOverId = bot.id;
         }}
         ondragleave={() => {
@@ -569,14 +767,14 @@
         }}
         ondrop={(e) => {
           e.preventDefault();
-          commitDrop(bot.id);
+          commitDrop(item.groupId, bot.id, dropPosition);
           endDrag();
         }}
         ondragend={endDrag}
         class:opacity-40={dragId === bot.id}
       >
         {#if dragOverId === bot.id && dragId !== bot.id}
-          <span class="absolute -top-1 left-2 right-2 h-0.5 rounded-full bg-[var(--brand)] z-10" aria-hidden="true"></span>
+          <span class="absolute {dropPosition === 'after' ? '-bottom-1' : '-top-1'} left-2 right-2 h-0.5 rounded-full bg-[var(--brand)] z-10" aria-hidden="true"></span>
         {/if}
         {#if isSelected}
           <span class="absolute left-0 top-1/2 -translate-y-1/2 h-6 w-[3px] rounded-full bg-[var(--rail-selected)] z-10"></span>
@@ -743,7 +941,44 @@
             </button>
             <button
               type="button"
-              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] text-left transition-colors cursor-pointer"
+              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] text-left transition-colors cursor-pointer disabled:opacity-50"
+              disabled={!canReorderBot(bot.id, -1)}
+              onclick={() => {
+                moveBotBy(bot.id, -1);
+                activeActionMenuBotId = null;
+              }}
+            >
+              <ArrowUp class="size-3.5 text-[var(--text-tertiary)]" />
+              {t("sidebar.moveEarlier")}
+            </button>
+            <button
+              type="button"
+              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] text-left transition-colors cursor-pointer disabled:opacity-50"
+              disabled={!canReorderBot(bot.id, 1)}
+              onclick={() => {
+                moveBotBy(bot.id, 1);
+                activeActionMenuBotId = null;
+              }}
+            >
+              <ArrowDown class="size-3.5 text-[var(--text-tertiary)]" />
+              {t("sidebar.moveLater")}
+            </button>
+            <button
+              type="button"
+              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--brand-text)] hover:bg-[var(--brand-soft)] text-left transition-colors cursor-pointer disabled:opacity-50"
+              disabled={!canOrganize}
+              onclick={() => {
+                movingBot = bot;
+                activeActionMenuBotId = null;
+              }}
+            >
+              <FolderPlus class="size-3.5 text-[var(--brand-text)]" />
+              {t("sidebar.moveToSection")}
+            </button>
+            <button
+              type="button"
+              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] text-left transition-colors cursor-pointer disabled:opacity-50"
+              disabled={!canOrganize}
               onclick={() => {
                 togglePinned(bot.id);
                 activeActionMenuBotId = null;
@@ -754,7 +989,8 @@
             </button>
             <button
               type="button"
-              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] text-left transition-colors cursor-pointer"
+              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] text-left transition-colors cursor-pointer disabled:opacity-50"
+              disabled={!canOrganize}
               onclick={() => {
                 markRead(bot.id);
                 activeActionMenuBotId = null;
@@ -776,7 +1012,8 @@
             </button>
             <button
               type="button"
-              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] text-left transition-colors cursor-pointer"
+              class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] text-left transition-colors cursor-pointer disabled:opacity-50"
+              disabled={!canOrganize}
               onclick={() => {
                 toggleHidden(bot.id);
                 activeActionMenuBotId = null;
@@ -1017,4 +1254,44 @@
       }}
     />
   {/await}
+{/if}
+
+{#if sectionDialogOpen}
+  <SidebarSectionDialog
+    section={editingSection}
+    onClose={() => { sectionDialogOpen = false; editingSection = null; }}
+    onSave={saveSection}
+  />
+{/if}
+
+{#if movingBot}
+  <MoveAgentDialog
+    botName={movingBot.name}
+    currentGroupId={sidebarOrganization.groupFor(movingBot.id, awaitingIds)}
+    {sections}
+    awaiting={awaitingIds.has(movingBot.id)}
+    onClose={() => (movingBot = null)}
+    onMove={moveFromDialog}
+  />
+{/if}
+
+{#if deletingSection}
+  <Dialog.Root open onOpenChange={(open) => !open && (deletingSection = null)}>
+    <Dialog.Content class="sm:max-w-md bg-[var(--surface-1)] border-[var(--hairline-strong)] shadow-[var(--shadow-xl)]">
+      <Dialog.Header>
+        <Dialog.Title class="text-sm font-bold text-[var(--text-primary)]">{t("sidebar.deleteSection")}</Dialog.Title>
+        <Dialog.Description class="text-xs leading-5 text-[var(--text-tertiary)]">
+          {t("sidebar.deleteSectionConfirm", { name: deletingSection.name })}
+        </Dialog.Description>
+      </Dialog.Header>
+      <Dialog.Footer class="mx-0 mb-0 rounded-none border-t-0 bg-transparent p-0">
+        <button type="button" class="inline-flex h-8 items-center rounded-lg border border-[var(--hairline)] bg-[var(--surface-2)] px-3 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer" onclick={() => (deletingSection = null)}>
+          {t("ui.cancel")}
+        </button>
+        <button type="button" class="inline-flex h-8 items-center rounded-lg bg-[var(--danger-text)] px-3 text-xs font-semibold text-[var(--text-on-light)] hover:opacity-90 cursor-pointer" onclick={() => void confirmDeleteSection()}>
+          {t("sidebar.deleteSection")}
+        </button>
+      </Dialog.Footer>
+    </Dialog.Content>
+  </Dialog.Root>
 {/if}

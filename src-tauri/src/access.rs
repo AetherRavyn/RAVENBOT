@@ -78,6 +78,12 @@ const OPERATOR_EXTRA: &[&str] = &[
     "set_bot_pinned",
     "set_bot_hidden",
     "mark_bot_read",
+    "reorder_bots",
+    "create_sidebar_section",
+    "rename_sidebar_section",
+    "delete_sidebar_section",
+    "set_sidebar_section_collapsed",
+    "move_bot_in_sidebar",
     "rename_thread",
     "delete_thread",
     "write_workspace_file",
@@ -194,6 +200,27 @@ mod tests {
         assert!(!role_allows("operator", "add_workspace_member"));
         assert!(!role_allows("operator", "set_workspace_member_role"));
         assert!(!role_allows("operator", "unknown_future_command"));
+    }
+
+    #[test]
+    fn sidebar_organization_matches_the_operator_boundary() {
+        for command in [
+            "reorder_bots",
+            "create_sidebar_section",
+            "rename_sidebar_section",
+            "delete_sidebar_section",
+            "set_sidebar_section_collapsed",
+            "move_bot_in_sidebar",
+        ] {
+            assert!(role_allows("owner", command), "{command}");
+            assert!(role_allows("operator", command), "{command}");
+            assert!(!role_allows("viewer", command), "{command}");
+            assert!(!role_allows("unknown", command), "{command}");
+        }
+        for role in ["owner", "operator", "viewer"] {
+            assert!(role_allows(role, "list_sidebar_sections"), "{role}");
+            assert!(role_allows(role, "list_bot_contacts"), "{role}");
+        }
     }
 
     #[test]

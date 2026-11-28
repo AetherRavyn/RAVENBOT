@@ -2993,9 +2993,11 @@ impl Runtime {
         }
 
         let rows: Vec<RosterRow> = sqlx::query_as(
-            "SELECT b.id, b.name, m.rank, m.specialty, b.status, b.hidden
+            "SELECT b.id, b.name, m.rank, m.specialty, b.status,
+                    COALESCE(c.hidden, b.hidden, 0) AS hidden
                FROM chatroom_members m
                JOIN bots b ON b.id = m.bot_id
+               LEFT JOIN bot_contacts c ON c.bot_id = b.id
               WHERE m.chatroom_id = ?
               ORDER BY b.sort_order, b.name",
         )
@@ -11338,11 +11340,9 @@ mod integration_tests {
         .await;
         member(&db, &room, "Kim", "Auditor", "Review", "paused").await;
         let ghost = member(&db, &room, "Ghost", "Intern", "Nothing", "idle").await;
-        // Set directly: `bots.hidden` is written outside `BotQueries`, and what is
-        // under test here is the roster's filtering, not the setter.
-        sqlx::query("UPDATE bots SET hidden = 1 WHERE id = ?")
-            .bind(ghost.id.to_string())
-            .execute(db.pool())
+        // Use the same contact-state path as the sidebar so Hidden has one
+        // effective source of truth for both surfaces.
+        ravenbot_db::queries::BotContactQueries::set_hidden(db.pool(), ghost.id, true)
             .await
             .unwrap();
 

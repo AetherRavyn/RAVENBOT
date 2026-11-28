@@ -6581,21 +6581,89 @@ async fn list_bot_contacts(state: State<'_, AppState>) -> Result<serde_json::Val
     ravenbot_db::queries::BotContactQueries::ensure_rows(state.db.pool())
         .await
         .map_err(|e| e.to_string())?;
-    let rows = ravenbot_db::queries::BotContactQueries::list(state.db.pool())
+    let rows = ravenbot_db::queries::BotContactQueries::list_with_section(state.db.pool())
         .await
         .map_err(|e| e.to_string())?;
     Ok(serde_json::Value::Array(
         rows.into_iter()
-            .map(|(bot_id, pinned, hidden, last_read_at)| {
-                serde_json::json!({
-                    "bot_id": bot_id,
-                    "pinned": pinned,
-                    "hidden": hidden,
-                    "last_read_at": last_read_at,
-                })
-            })
+            .map(
+                |(bot_id, pinned, hidden, section_id, section_sort_order, last_read_at)| {
+                    serde_json::json!({
+                        "bot_id": bot_id,
+                        "pinned": pinned,
+                        "hidden": hidden,
+                        "section_id": section_id,
+                        "section_sort_order": section_sort_order,
+                        "last_read_at": last_read_at,
+                    })
+                },
+            )
             .collect(),
     ))
+}
+
+#[tauri::command]
+async fn list_sidebar_sections(
+    state: State<'_, AppState>,
+) -> Result<Vec<ravenbot_db::sidebar::SidebarSection>, String> {
+    ravenbot_db::sidebar::SidebarSectionQueries::list(state.db.pool()).await
+}
+
+#[tauri::command]
+async fn create_sidebar_section(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<ravenbot_db::sidebar::SidebarSection, String> {
+    ravenbot_db::sidebar::SidebarSectionQueries::create(state.db.pool(), &name).await
+}
+
+#[tauri::command]
+async fn rename_sidebar_section(
+    state: State<'_, AppState>,
+    section_id: Uuid,
+    name: String,
+) -> Result<ravenbot_db::sidebar::SidebarSection, String> {
+    ravenbot_db::sidebar::SidebarSectionQueries::rename(state.db.pool(), section_id, &name)
+        .await?
+        .ok_or_else(|| "The sidebar section no longer exists.".to_string())
+}
+
+#[tauri::command]
+async fn delete_sidebar_section(
+    state: State<'_, AppState>,
+    section_id: Uuid,
+) -> Result<bool, String> {
+    ravenbot_db::sidebar::SidebarSectionQueries::delete(state.db.pool(), section_id).await
+}
+
+#[tauri::command]
+async fn set_sidebar_section_collapsed(
+    state: State<'_, AppState>,
+    section_id: Uuid,
+    collapsed: bool,
+) -> Result<bool, String> {
+    ravenbot_db::sidebar::SidebarSectionQueries::set_collapsed(
+        state.db.pool(),
+        section_id,
+        collapsed,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn move_bot_in_sidebar(
+    state: State<'_, AppState>,
+    bot_id: Uuid,
+    group_id: String,
+    before_bot_id: Option<Uuid>,
+) -> Result<(), String> {
+    ravenbot_db::sidebar::SidebarSectionQueries::move_bot(
+        state.db.pool(),
+        bot_id,
+        &group_id,
+        before_bot_id,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -26175,6 +26243,12 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         update_bot,
         delete_bot,
         list_bot_contacts,
+        list_sidebar_sections,
+        create_sidebar_section,
+        rename_sidebar_section,
+        delete_sidebar_section,
+        set_sidebar_section_collapsed,
+        move_bot_in_sidebar,
         set_bot_pinned,
         set_bot_hidden,
         mark_bot_read,

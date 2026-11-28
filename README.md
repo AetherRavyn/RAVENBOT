@@ -110,8 +110,10 @@ from the history drawer, and the last thread you opened for an agent is restored
 after a reload. Narrow windows keep the conversation usable: secondary header
 actions move into a **More** menu and the browser dock becomes an overlay rather
 than squeezing the thread below its minimum width. Larger fleets stay legible:
-the sidebar groups **Pinned**, **Waiting on you**, **Hidden** and **Agents** with
-counts and remembered collapse state, and `Shift+?` (or the command palette)
+the sidebar groups **Pinned**, **Waiting on you**, custom sections, **Hidden**
+and **Agents** with counts and remembered collapse state. Owners and operators
+can create/rename sections and drag agents across groups; keyboard users have
+**Move to section** plus **Move earlier/later** actions. `Shift+?` (or the command palette)
 opens the keyboard cheat sheet. The same palette searches project files by name
 and relative path, then opens the exact file in Projects without leaving the
 workspace; hidden/generated folders and symlinks are excluded and a bounded scan
@@ -507,15 +509,15 @@ The design contracts are in [`docs/agent-harness.md`](docs/agent-harness.md) and
 RAVENBOT is tested at the boundaries that matter: the agent loop, approvals,
 sandboxing, persistence, provider failure, memory retrieval, and the UI.
 
-- **1,319 Rust tests passed** across the workspace, with 17 opt-in/platform tests
-  ignored. This includes 283 Tauri library tests plus 7 cross-tenant isolation
-  tests, 261 runtime tests, 245 skill tests, 145 database tests, 103 core tests,
+- **1,325 Rust tests passed** across the workspace, with 17 opt-in/platform tests
+  ignored. This includes 284 Tauri library tests plus 7 cross-tenant isolation
+  tests, 261 runtime tests, 245 skill tests, 150 database tests, 103 core tests,
   44 vision tests, 35 memory tests, 33 MCP tests, and 40 remote-access tests.
-- **1,152 frontend tests** across 170 files. A gate rejects literal English
+- **1,183 frontend tests** across 175 files. A gate rejects literal English
   `aria-label` values, and axe checks cover 20+ surfaces; accessible names follow
-  the selected locale. All twelve locales carry the same 3,184 keys.
-- **Five browser visual snapshots** cover the theme palette, provider settings,
-  agent chat, office workspace and New task composer. The UI gate also baselines
+  the selected locale. All twelve locales carry the same 3,212 keys.
+- **Six browser visual snapshots** cover the theme palette, provider settings,
+  agent chat, office workspace, New task composer and custom sidebar sections. The UI gate also baselines
   existing raw colour literals and fails on new or increased ones.
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets`,
   `npm run check`, `npm test`, and `npm run test:visual` are the local gates.

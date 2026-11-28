@@ -4,6 +4,28 @@ All notable changes to RAVENBOT are documented here.
 
 ## Unreleased
 
+### Custom sidebar sections and cross-group drag
+
+- **Named fleet sections.** Owners and operators can create, rename, collapse and
+  delete persistent custom sections. Empty sections remain visible as drop
+  targets, names are bounded and case-insensitively unique, and built-in group
+  names are reserved.
+- **Atomic cross-group moves.** Dragging an agent onto a row or heading updates
+  membership and order in one transaction. Custom sections keep their own member
+  order, so organizing the sidebar does not rewrite the office roster order.
+  Pinned/Hidden remain overlays and Waiting remains a derived attention group.
+- **Keyboard and role parity.** Every drag has a **Move to section** dialog and
+  **Move earlier/later** alternative. Viewers can locally expand shared collapsed
+  sections but cannot organize; operators now pass the central IPC gate for
+  reorder and section commands.
+- **Consistent visibility.** Compact mode respects hidden agents, and the office
+  roster now reads the same contact-hidden state as the sidebar. Failed mutations
+  roll back optimistic state, and search temporarily expands groups while drag is
+  disabled.
+- **Coverage.** Migration/query/access tests, pure grouping/order tests, store
+  rollback tests, sidebar CRUD/drag/role/a11y DOM tests, twelve-locale parity and
+  a sixth Playwright sidebar snapshot.
+
 ### Undoable task starts and task templates
 
 - **A real New task composer.** The Tasks view now lets an owner or operator

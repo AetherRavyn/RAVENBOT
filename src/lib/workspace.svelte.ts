@@ -75,6 +75,7 @@ class Workspace {
   settingsTab = $state("keys");
   settingsProvider = $state<string | null>(null);
   srMessage = $state("");
+  private orderRevision = 0;
 
   selectedBot = $derived(this.bots.find((b: any) => b.id === this.selectedBotId));
   selectedRoom = $derived(this.chatrooms.find((r: any) => r.id === this.selectedRoomId));
@@ -189,16 +190,19 @@ class Workspace {
     }
   }
 
-  /** Persist sidebar drag-reorder. `orderedIds` is the displayed order; bots
-      not in the list (filtered out) keep their relative order. */
-  reorderBots(orderedIds: string[]) {
+  /** Apply a complete fleet order. `persist: false` is an optimistic preview
+      for an atomic sidebar placement command; a newer move invalidates an older
+      persistence failure so it cannot roll back the wrong order. */
+  reorderBots(orderedIds: string[], persist = true) {
+    const revision = ++this.orderRevision;
     const pos = new Map(orderedIds.map((id, i) => [id, i]));
     const order = (b: any) => pos.get(b.id) ?? Number.MAX_SAFE_INTEGER;
     const previous = this.bots;
     this.bots = [...this.bots].sort((a: any, b: any) => order(a) - order(b));
+    if (!persist) return;
     invoke("reorder_bots", { orderedIds }).catch((e) => {
       console.error("Failed to reorder bots:", e);
-      this.bots = previous;
+      if (revision === this.orderRevision) this.bots = previous;
     });
   }
 

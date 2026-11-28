@@ -6,6 +6,8 @@ import Sidebar from "./Sidebar.svelte";
 import { AGENT_TEMPLATES } from "$lib/agentTemplates";
 import { drafts, threadDraftKey } from "$lib/chat/drafts";
 import { setLocale } from "$lib/i18n";
+import { sidebarOrganization } from "$lib/sidebarOrganization.svelte";
+import { sessionRole } from "$lib/sessionRole.svelte";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -24,9 +26,16 @@ describe("Sidebar agent templates", () => {
     cleanup();
     setLocale("en");
     window.localStorage.clear();
+    sessionRole.role = "owner";
+    sessionRole.loaded = true;
+    sidebarOrganization.contacts = {};
+    sidebarOrganization.sections = [];
+    sidebarOrganization.unread = {};
+    sidebarOrganization.showHidden = false;
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (command: string) => {
       if (command === "list_bot_contacts") return [];
+      if (command === "list_sidebar_sections") return [];
       if (command === "get_unread_counts") return {};
       if (command === "create_bot") return created;
       return null;
@@ -36,6 +45,11 @@ describe("Sidebar agent templates", () => {
   afterEach(() => {
     cleanup();
     window.localStorage.clear();
+    sidebarOrganization.contacts = {};
+    sidebarOrganization.sections = [];
+    sidebarOrganization.unread = {};
+    sidebarOrganization.showHidden = false;
+    sessionRole.loaded = false;
     drafts.clear(threadDraftKey(created.id, null));
     vi.restoreAllMocks();
   });

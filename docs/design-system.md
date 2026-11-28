@@ -276,6 +276,22 @@ a file caught mid-save keeps its previous good definition. The directory is read
 on startup, polled every two seconds and refreshed on window focus, so rename,
 write and delete apply without a restart. Nothing is downloaded.
 
+## Fleet organization
+
+The sidebar keeps built-in groups disjoint with **Hidden > Pinned > Waiting >
+custom section > Agents** precedence. Custom membership is an underlying home:
+pinning or hiding an agent preserves it, and a waiting agent temporarily surfaces
+in Waiting until the approval/question clears. Waiting is derived and cannot be
+assigned by a drop.
+
+Custom headings use the same type, hairline, surface and focus tokens as built-in
+headings. Empty sections stay visible as drop targets. Pointer drag offers
+before/after/append placement; **Move to section** and **Move earlier/later**
+provide the keyboard-equivalent flow. Viewers may locally expand a shared
+collapsed section without changing its persisted state. Drag is disabled during search/filtering, and organization controls require
+a loaded owner/operator role. Custom member order is section-local; built-in moves
+use the existing fleet order.
+
 ## Verification
 
 - `scripts/check-ui-foundation.mjs` — hard-fails raw hex colors in Svelte
@@ -284,8 +300,11 @@ write and delete apply without a restart. Nothing is downloaded.
   hex/Tailwind/CSS colour literals are baselined per file; new or increased
   counts fail. It runs as part of `npm run check` and CI.
 - `tests/visual/surfaces.pw.ts` — Playwright snapshots for the theme palette,
-  provider settings, agent chat, office workspace and New task composer, with
-  deterministic Tauri fixtures and reduced motion.
+  provider settings, agent chat, office workspace, New task composer and custom
+  sidebar sections, with deterministic Tauri fixtures and reduced motion.
+- `sidebarGroups.test.ts`, `sidebarOrganization.test.ts` and
+  `Sidebar.sections.dom.test.ts` — precedence, section-local ordering, atomic
+  move payloads, CRUD/collapse, empty drop targets, rollback, role gating and axe.
 - `TaskComposer.dom.test.ts` and `TasksView.dom.test.ts` — template prefill,
   editable validation, exact create payload, role/kill-switch gating, immediate
   row updates and queued-start Undo.

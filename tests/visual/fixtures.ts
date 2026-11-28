@@ -131,7 +131,11 @@ const fixtures: Record<string, unknown> = {
   list_pending_approvals: [],
   list_pending_questions: [],
   list_agent_tasks: [],
-  list_bot_contacts: [{ bot_id: "bot-1", pinned: true, hidden: false }],
+  list_sidebar_sections: [{ id: "section-research", name: "Research", position: 0, collapsed: false }],
+  list_bot_contacts: [
+    { bot_id: "bot-1", pinned: true, hidden: false, section_id: null, section_sort_order: 0 },
+    { bot_id: "bot-2", pinned: false, hidden: false, section_id: "section-research", section_sort_order: 0 },
+  ],
   get_unread_counts: {},
   list_projects: [{ id: "room-1", name: "Ops", kind: "office", paths: ["/projects/acme"] }],
   file_change_totals: [],

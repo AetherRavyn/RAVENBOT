@@ -199,6 +199,26 @@ appears after a delay:
    same sheet opens after the palette closes.
 6. Confirm every binding in the sheet works on the current platform, including
    the displayed modifier key.
+7. Create custom sections named **Research** and **Launch**. Confirm the empty
+   sections remain visible with a count of zero and can receive drops.
+8. Rename Research, collapse it, reload, and confirm the new name, members and
+   collapse state return. Delete Launch and confirm any members return to their
+   normal built-in/custom group instead of disappearing.
+9. Drag an agent from Agents onto a Research row and then between two Research
+   rows. Reload and confirm membership and the exact custom order persist. Repeat
+   within Pinned/Agents and confirm the office roster order is not changed by a
+   custom-section-only rearrangement.
+10. Try dropping a non-waiting agent onto **Waiting on you**, and try moving an
+    actively waiting agent into a manual section. Confirm both are refused with
+    an explanation; resolve the approval/question and confirm the agent returns
+    to its custom home.
+11. As an operator, confirm section creation, drag, **Move to section**, and
+    **Move earlier/later** work. As a viewer, confirm New section, drag and
+    move/pin/hide controls are disabled, but a shared collapsed section can still
+    be expanded locally.
+12. Hide an agent, confirm it disappears from both full and compact navigation,
+    and ask an office agent for its roster; confirm the hidden colleague is not
+    listed.
 
 ## Manual first-run flow check
 

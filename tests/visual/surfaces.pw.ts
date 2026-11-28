@@ -24,6 +24,15 @@ async function openSettings(page: Page): Promise<void> {
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
 }
 
+test("sidebar sections", async ({ page }) => {
+  await installVisualMocks(page);
+  await page.goto("/");
+  const sidebar = page.getByRole("complementary", { name: "Fleet navigator" });
+  await expect(sidebar.getByRole("button", { name: /^Research · 1/ })).toBeVisible({ timeout: 15_000 });
+  await settle(page);
+  await expect(sidebar).toHaveScreenshot("sidebar.png");
+});
+
 test("theme palette", async ({ page }) => {
   await installVisualMocks(page);
   await page.goto("/");

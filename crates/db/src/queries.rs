@@ -8921,6 +8921,32 @@ impl BotContactQueries {
             .collect())
     }
 
+    /// Contact rows plus custom-section membership for the grouped sidebar.
+    pub async fn list_with_section(
+        pool: &SqlitePool,
+    ) -> Result<Vec<(Uuid, bool, bool, Option<Uuid>, i64, Option<String>)>, sqlx::Error> {
+        let rows: Vec<(String, i64, i64, Option<String>, i64, Option<String>)> = sqlx::query_as(
+            "SELECT bot_id, pinned, hidden, section_id, section_sort_order, last_read_at FROM bot_contacts ORDER BY section_sort_order ASC, bot_id ASC",
+        )
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, pinned, hidden, section, section_order, read)| {
+                Some((
+                    Uuid::parse_str(&id).ok()?,
+                    pinned != 0,
+                    hidden != 0,
+                    section
+                        .as_deref()
+                        .and_then(|value| Uuid::parse_str(value).ok()),
+                    section_order,
+                    read,
+                ))
+            })
+            .collect())
+    }
+
     pub async fn set_pinned(
         pool: &SqlitePool,
         bot_id: Uuid,

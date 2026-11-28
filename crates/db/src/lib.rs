@@ -9,6 +9,7 @@ pub mod migrations;
 pub mod models;
 pub mod queries;
 pub mod secrets;
+pub mod sidebar;
 pub mod vault_import;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};

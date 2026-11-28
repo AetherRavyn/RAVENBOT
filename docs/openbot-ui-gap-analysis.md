@@ -126,10 +126,14 @@ waiting filter, and had a hidden toggle, but the groups were not visually
 separated.
 
 **User pain solved:** with more than a handful of agents, the list is no longer
-a flat scroll. Pinned, Waiting on you, Hidden and Agents are separate headings
-with counts; each group collapses and remembers its state; a search temporarily
-expands collapsed groups so a match is never hidden. Pinned and waiting rows are
-disjoint, and existing drag persistence still writes the visible order.
+a flat scroll. Pinned, Waiting on you, custom sections, Hidden and Agents are
+separate headings with counts; each group collapses and remembers its state; a
+search temporarily expands collapsed groups so a match is never hidden. Owners
+and operators can create, rename and delete named sections, then drag agents
+across rows/headings with atomic membership and order persistence. Custom member
+order is independent of office roster order. A keyboard **Move to section** dialog
+matches pointer drag, viewers cannot organize, and Waiting remains derived rather
+than becoming a fake manual assignment.
 
 ### P1 — Keyboard shortcut help — shipped
 
@@ -179,27 +183,26 @@ growth gate.
 
 **Shipped**
 
-- Playwright snapshots for the theme palette, provider settings, agent chat and
-  office workspace, rendered against the real app with deterministic Tauri
-  fixtures. Animations and carets are disabled and the viewport is fixed.
+- Playwright snapshots for the theme palette, provider settings, agent chat,
+  office workspace, New task composer and custom sidebar sections, rendered
+  against the real app with deterministic Tauri fixtures. Animations and carets
+  are disabled and the viewport is fixed.
 - `scripts/check-ui-foundation.mjs` baselines existing raw hex, Tailwind palette
   and CSS colour literals per file. New literals or increased counts fail the
   gate; semantic tokens are the only forward path.
 - CI installs Chromium and runs `bun run test:visual`; local updates use
   `bun run test:visual:update`.
 
-## Recommended next slices
+## Recommended next slice
 
-1. **Custom sidebar sections and cross-group drag** — let a large fleet organize
-   itself beyond the built-in Pinned/Waiting/Hidden groups.
-2. **Provider-native grounding** — carry provider citation payloads into the
+1. **Provider-native grounding** — carry provider citation payloads into the
    existing source-chip pipeline instead of only harvesting tool results.
 
 ## Verification
 
-- Rust workspace: 1,319 passed, 0 failed, 17 ignored across the current suite.
-- Frontend: 1,152 passed across 170 files.
-- Locale parity: 3,184 keys in each of the twelve dictionaries.
-- Visual regression: 5 Playwright snapshots passed on Chromium.
+- Rust workspace: 1,325 passed, 0 failed, 17 ignored across the current suite.
+- Frontend: 1,183 passed across 175 files.
+- Locale parity: 3,212 keys in each of the twelve dictionaries.
+- Visual regression: 6 Playwright snapshots passed on Chromium.
 - `svelte-check`: 0 errors, 0 warnings.
 - Production build: clean.

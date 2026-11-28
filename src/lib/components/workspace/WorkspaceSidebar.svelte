@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import Sidebar from "$lib/components/Sidebar.svelte";
   import ChatRoomList from "$lib/components/ChatRoomList.svelte";
   import RavenAvatar from "$lib/components/RavenAvatar.svelte";
   import { t } from "$lib/i18n";
   import { workspace, RAIL_WIDTH } from "$lib/workspace.svelte";
   import { fleetActivity } from "$lib/fleetActivity.svelte";
+  import { sidebarOrganization } from "$lib/sidebarOrganization.svelte";
   import { getDiceBearUrl, DEFAULT_AVATAR_STYLE } from "$lib/utils";
   import { openBotColourForName, openBotUrl, parseOpenBotStyle } from "$lib/openBotAvatar";
   import { cn } from "$lib/utils.js";
@@ -42,7 +44,7 @@
           selected: workspace.selectedRoomId === r.id,
           select: () => workspace.selectRoom(r.id),
         }))
-      : workspace.bots.map((b: any) => ({
+      : sidebarOrganization.visibleBots(workspace.bots).map((b: any) => ({
           id: b.id,
           name: b.name || "",
           avatar: avatarFor(b.name || "bot", b),
@@ -62,7 +64,10 @@
     dockTarget && !isRooms ? fleetActivity.get(dockTarget.id) : "idle",
   );
 
-
+  onMount(() => {
+    void sidebarOrganization.start();
+    return () => sidebarOrganization.stop();
+  });
 </script>
 
 <aside
@@ -117,7 +122,7 @@
           onBotDeleted={(id) => workspace.handleBotDeleted(id)}
           openSettings={() => workspace.openSettings()}
           onNewChat={() => workspace.newChat()}
-          onReorder={(ids) => workspace.reorderBots(ids)}
+          onReorder={(ids, persist) => workspace.reorderBots(ids, persist)}
           onOpenSearch={() => (workspace.showPalette = true)}
         />
       {/if}

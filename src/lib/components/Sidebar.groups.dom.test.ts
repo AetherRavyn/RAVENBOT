@@ -6,6 +6,8 @@ import Sidebar from "./Sidebar.svelte";
 import { attention, type AttentionItem } from "$lib/attention.svelte";
 import { setLocale } from "$lib/i18n";
 import { a11yViolations } from "$lib/test/a11y";
+import { sidebarOrganization } from "$lib/sidebarOrganization.svelte";
+import { sessionRole } from "$lib/sessionRole.svelte";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -56,14 +58,21 @@ describe("Sidebar fleet groups", () => {
     setLocale("en");
     window.localStorage.clear();
     attention.items = [attentionItem()];
+    sessionRole.role = "owner";
+    sessionRole.loaded = true;
+    sidebarOrganization.contacts = {};
+    sidebarOrganization.sections = [];
+    sidebarOrganization.unread = {};
+    sidebarOrganization.showHidden = false;
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (command: string) => {
       if (command === "list_bot_contacts") {
         return [
-          { bot_id: "bot-1", pinned: true, hidden: false },
-          { bot_id: "bot-3", pinned: false, hidden: true },
+          { bot_id: "bot-1", pinned: true, hidden: false, section_id: null, section_sort_order: 0 },
+          { bot_id: "bot-3", pinned: false, hidden: true, section_id: null, section_sort_order: 0 },
         ];
       }
+      if (command === "list_sidebar_sections") return [];
       if (command === "get_unread_counts") return {};
       return null;
     });
@@ -72,6 +81,11 @@ describe("Sidebar fleet groups", () => {
   afterEach(() => {
     cleanup();
     attention.items = [];
+    sidebarOrganization.contacts = {};
+    sidebarOrganization.sections = [];
+    sidebarOrganization.unread = {};
+    sidebarOrganization.showHidden = false;
+    sessionRole.loaded = false;
     window.localStorage.clear();
     vi.restoreAllMocks();
   });
