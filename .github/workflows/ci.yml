@@ -96,6 +96,12 @@ jobs:
           bun run check
           bun run test
 
+      - name: Install Playwright Chromium
+        run: bunx playwright install --with-deps chromium
+
+      - name: Visual regression snapshots
+        run: bun run test:visual
+
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest

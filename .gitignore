@@ -56,6 +56,11 @@ __pycache__/
 src-tauri/gen/
 .svelte-kit/
 
+# Playwright visual-regression artifacts
+/test-results/
+/playwright-report/
+/blob-report/
+
 # Agent tool local settings
 .qoder/
 .commandcode/

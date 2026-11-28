@@ -511,11 +511,14 @@ sandboxing, persistence, provider failure, memory retrieval, and the UI.
 - **1,125 frontend tests** across 166 files. A gate rejects literal English
   `aria-label` values, and axe checks cover 20+ surfaces; accessible names follow
   the selected locale.
+- **Four browser visual snapshots** cover the theme palette, provider settings,
+  agent chat and office workspace. The UI gate also baselines existing raw
+  colour literals and fails on new or increased ones.
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets`,
-  `npm run check`, and `npm test` are the local gates.
+  `npm run check`, `npm test`, and `npm run test:visual` are the local gates.
 - CI runs the Rust workspace, the Docker sandbox live test, frontend checks, the
-  frontend suite, `cargo audit`, `cargo-deny`, and macOS/Windows service
-  contracts.
+  frontend suite, Playwright visual snapshots, `cargo audit`, `cargo-deny`, and
+  macOS/Windows service contracts.
 
 Useful evidence lives in [`CHANGELOG.md`](CHANGELOG.md) and
 [`docs/COMPETITIVE-AUDIT-2026.md`](docs/COMPETITIVE-AUDIT-2026.md); both record

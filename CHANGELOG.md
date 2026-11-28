@@ -4,6 +4,19 @@ All notable changes to RAVENBOT are documented here.
 
 ## Unreleased
 
+### Visual regression and token gates
+
+- **Real-browser snapshots.** Playwright captures the theme palette, provider
+  settings, agent chat and office workspace against the actual app with
+  deterministic Tauri fixtures. Fixed viewport, reduced motion, disabled
+  animations/carets and committed baselines make unintended UI changes fail CI.
+- **Raw-colour growth gate.** The UI foundation script now baselines existing
+  hex, Tailwind palette and CSS colour literals per file. New literals or
+  increased counts fail; semantic tokens are the forward path.
+- **CI and local commands.** `bun run test:visual` is the regression gate;
+  `bun run test:visual:update` deliberately refreshes all baselines. CI installs
+  Chromium and runs the same command.
+
 ### Full-screen first-run flow
 
 - **Four resumable steps.** Onboarding is now a full-screen **Language →

@@ -140,6 +140,18 @@ appears after a delay:
    the chat says to open RAVENBOT and that `answer <id> <text>` is refused.
 9. As a non-owner workspace role, confirm `submit_api_key_answer` is refused.
 
+## Visual regression maintenance
+
+1. Run `bun run test:visual` before a release. The four snapshots cover the
+   palette, provider settings, agent chat and office workspace.
+2. If a deliberate UI change alters a snapshot, inspect the diff, then run
+   `bun run test:visual:update` and review every changed PNG before committing.
+3. Do not update snapshots to make an unexplained layout shift disappear. The
+   Tauri fixtures live in `tests/visual/fixtures.ts`; keep them deterministic and
+   free of real user data.
+4. The UI foundation gate rejects new raw colour literals. Replace them with
+   semantic tokens rather than growing `scripts/ui-foundation-baseline.json`.
+
 ## Manual What's New and provider-recovery check
 
 1. Open **Settings → About** and click **What's new**. Confirm the overlay shows

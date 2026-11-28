@@ -165,27 +165,36 @@ errors in the transcript render a recovery card that names the provider and
 opens its exact API-key row; local providers open Local AI. Other model errors
 keep the general model-settings path. No remote release feed is involved.
 
-### P3 — UI quality gates
+### P3 — UI quality gates — shipped
 
-RAVENBOT already enforces the 11 px type floor, component-style boundaries, and
-i18n key parity. OpenBot adds Storybook, visual regression, and design-token
-linting.
+RAVENBOT already enforced the 11 px type floor, component-style boundaries, and
+i18n key parity. It now also has browser visual regression and a raw-colour
+growth gate.
 
-**Next slice:** visual snapshots for the palette, settings, chat, and office
-surfaces; a token lint that rejects raw color literals in components.
+**Shipped**
+
+- Playwright snapshots for the theme palette, provider settings, agent chat and
+  office workspace, rendered against the real app with deterministic Tauri
+  fixtures. Animations and carets are disabled and the viewport is fixed.
+- `scripts/check-ui-foundation.mjs` baselines existing raw hex, Tailwind palette
+  and CSS colour literals per file. New literals or increased counts fail the
+  gate; semantic tokens are the only forward path.
+- CI installs Chromium and runs `bun run test:visual`; local updates use
+  `bun run test:visual:update`.
 
 ## Recommended next three slices
 
-1. **Visual regression and token gates** — snapshot the palette, settings, chat,
-   and office surfaces before a release.
-2. **Undoable task starts and task templates** — make background work easy to
+1. **Undoable task starts and task templates** — make background work easy to
    launch and reverse without hiding the ledger.
-3. **Custom sidebar sections and cross-group drag** — let a large fleet organize
+2. **Custom sidebar sections and cross-group drag** — let a large fleet organize
    itself beyond the built-in Pinned/Waiting/Hidden groups.
+3. **Provider-native grounding** — carry provider citation payloads into the
+   existing source-chip pipeline instead of only harvesting tool results.
 
 ## Verification
 
 - Rust workspace: 1,310 passed, 0 failed, 17 ignored across the current suite.
 - Frontend: 1,125 passed across 166 files.
+- Visual regression: 4 Playwright snapshots passed on Chromium.
 - `svelte-check`: 0 errors, 0 warnings.
 - Production build: clean.

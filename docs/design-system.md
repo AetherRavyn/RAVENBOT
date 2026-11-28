@@ -280,8 +280,12 @@ write and delete apply without a restart. Nothing is downloaded.
 
 - `scripts/check-ui-foundation.mjs` — hard-fails raw hex colors in Svelte
   styles/inline styles, `!important`, off-scale text, and native `<select>`
-  growth outside `components/ui` beyond the checked-in baseline. It runs as
-  part of `npm run check` and CI.
+  growth outside `components/ui` beyond the checked-in baseline. Existing raw
+  hex/Tailwind/CSS colour literals are baselined per file; new or increased
+  counts fail. It runs as part of `npm run check` and CI.
+- `tests/visual/surfaces.pw.ts` — Playwright snapshots for the theme palette,
+  provider settings, agent chat and office workspace, with deterministic Tauri
+  fixtures and reduced motion.
 - `type-scale.test.ts` — the 11px floor and the allowed size scale.
 - `no-component-styles.test.ts` — all styling stays in global CSS.
 - `no-inline-comments.test.ts` — template comments cannot add stray text.
