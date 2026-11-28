@@ -4,6 +4,24 @@ All notable changes to RAVENBOT are documented here.
 
 ## Unreleased
 
+### Full-screen first-run flow
+
+- **Four resumable steps.** Onboarding is now a full-screen **Language →
+  Provider → Default agent → First office** flow. Completed setup is skipped,
+  language is remembered, and closing early leaves the Home checklist intact.
+- **Real provider/model choice.** The flow detects Ollama and configured
+  providers, lists local models, loads cloud model choices, and creates The Raven
+  with the selected provider/model. Opening Settings from the provider step
+  hides the flow and resumes it when Settings closes.
+- **Real office creation.** The final step opens the existing office creator and
+  hands the created room back to the workspace; no office is fabricated.
+- **Honest readiness.** A local model cannot rescue an agent configured for a
+  missing cloud key, and a cloud key cannot rescue an agent pointed at a stopped
+  Ollama. The Home checklist uses the same rule.
+- **Tests.** DOM coverage for the local four-step path, missing-provider
+  recovery, completed setup, and provider-readiness unit tests; all twelve
+  locales carry the new flow copy.
+
 ### What's New and provider recovery
 
 - **Local release notes.** Settings → About and the command palette open a

@@ -41,6 +41,12 @@ describe("first-run setup checklist", () => {
     expect(hasModelPath(facts({ agent: localAgent, providers: ["openai"] }))).toBe(false);
   });
 
+  it("requires the configured agent's own provider", () => {
+    const cloud = { id: "raven", config: { model_provider: "openai" } };
+    expect(hasModelPath(facts({ agent: cloud, ollamaModels: [{ id: "llama" }] }))).toBe(false);
+    expect(hasModelPath(facts({ agent: cloud, providers: ["openai"] }))).toBe(true);
+  });
+
   it("walks provider → agent → office in order", () => {
     const provider = facts({ providers: ["openai"] });
     expect(nextSetupStep(setupSteps(provider))).toBe("agent");

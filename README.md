@@ -394,14 +394,17 @@ database and data root; `RAVENBOT_DB` overrides the database path.
 
 ### First run
 
-1. Start Ollama and pull a tool-capable model (for example
-   `ollama pull llama3.1`), or add an API key in **Settings → Providers**.
-2. RAVENBOT creates **The Raven**, the default lead agent. Give it a name and a
-   model, or keep the defaults.
-3. Home keeps a **setup checklist** until a model path, The Raven, and a first
-   office exist. It survives a dismissed onboarding modal, detects local Ollama,
-   opens the right settings, and creates the office in place.
-4. Start a thread and ask for something real: "read this repository and tell me
+1. The full-screen setup flow asks for your language, detects Ollama and
+   configured providers, and lets you choose a real provider/model. Start Ollama
+   and pull a tool-capable model (for example `ollama pull llama3.1`), or add an
+   API key in **Settings → Providers**.
+2. Name **The Raven**, the default lead agent, or keep the default. RAVENBOT
+   creates a real bot and carries its provider/model into the fleet.
+3. The last step opens the real office creator. Pick a template, name the office,
+   and review the proposed roster before anything runs.
+4. Closing setup early is safe: Home keeps a checklist until the provider, The
+   Raven, and a first office exist, and returning from Settings resumes the flow.
+5. Start a thread and ask for something real: "read this repository and tell me
    what is broken", "run the tests and fix the first failure", or "design an
    office that audits this project".
 5. Open the right-hand panels to inspect tool calls, reasoning, artifacts,
@@ -505,7 +508,7 @@ sandboxing, persistence, provider failure, memory retrieval, and the UI.
   plus 7 cross-tenant isolation tests, 259 runtime tests, 244 skill tests, 143
   database tests, 103 core tests, 42 vision tests, 35 memory tests, 33 MCP
   tests, and 40 remote-access tests.
-- **1,119 frontend tests** across 166 files. A gate rejects literal English
+- **1,125 frontend tests** across 166 files. A gate rejects literal English
   `aria-label` values, and axe checks cover 20+ surfaces; accessible names follow
   the selected locale.
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets`,

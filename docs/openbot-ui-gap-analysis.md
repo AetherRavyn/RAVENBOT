@@ -83,23 +83,20 @@ event the owner agent can wait for; a person can see it across every agent.
 **Next slice:** undoable starts and task templates. The current view is
 read/stop, not a planner.
 
-### P0 — First-run flow that finishes the job — checklist shipped
+### P0 — First-run flow that finishes the job — shipped
 
-RAVENBOT’s onboarding modal asks for a provider key and The Raven, the default agent.
-OpenBot’s first run is a full sequence: language, provider detection/download,
-sign-in, model choice, and a clear transition into the workspace.
+RAVENBOT’s onboarding is now a full-screen, resumable sequence rather than a
+small modal: **Language → Provider → Default agent → First office**. It
+remembers the language, detects Ollama and configured providers, lets the person
+choose a real provider/model, creates The Raven, and opens the real office
+creator. Existing setup is skipped step by step; closing the flow leaves the Home
+checklist in place. Opening Settings from the provider step hides the flow and
+resumes it when Settings closes.
 
-**User pain solved:** a dismissible modal no longer hides missing setup behind a
-clean Home screen. Home now shows a **setup checklist** (provider → architect →
-first office) until all three exist. It detects a cloud key or a local Ollama
-model, opens provider settings or the existing onboarding for The Raven, and
-opens the real office creator for the first office. Completed rows are marked;
-only the next incomplete row has an action; the card reloads after Settings or a
-bot change and disappears when the setup is complete.
-
-**Still next:** the full-screen first-run sequence with language choice,
-provider download/detection, and a single transition into the first office. The
-checklist is the persistent safety net, not a replacement for that flow.
+Provider readiness is exact: a local model does not rescue an agent configured
+for a missing cloud key, and a cloud key does not rescue an agent pointed at a
+stopped Ollama. No sign-in or remote account is faked; local accounts remain the
+existing optional workspace-sharing path.
 
 ### P1 — Agent templates — shipped
 
@@ -181,14 +178,14 @@ surfaces; a token lint that rejects raw color literals in components.
 
 1. **Visual regression and token gates** — snapshot the palette, settings, chat,
    and office surfaces before a release.
-2. **Full-screen first-run sequence** — language choice, provider detection and
-   a single transition into the first office.
-3. **Undoable task starts and task templates** — make background work easy to
+2. **Undoable task starts and task templates** — make background work easy to
    launch and reverse without hiding the ledger.
+3. **Custom sidebar sections and cross-group drag** — let a large fleet organize
+   itself beyond the built-in Pinned/Waiting/Hidden groups.
 
 ## Verification
 
 - Rust workspace: 1,310 passed, 0 failed, 17 ignored across the current suite.
-- Frontend: 1,119 passed across 166 files.
+- Frontend: 1,125 passed across 166 files.
 - `svelte-check`: 0 errors, 0 warnings.
 - Production build: clean.

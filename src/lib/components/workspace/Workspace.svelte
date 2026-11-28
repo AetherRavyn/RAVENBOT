@@ -57,14 +57,24 @@
   let marketplaceModalBotId = $state<string | null>(null);
   let marketplaceOpen = $state(false);
   let showOnboarding = $state(false);
+  let resumeOnboarding = $state(false);
   let showShortcuts = $state(false);
   let showWhatsNew = $state(false);
 
   function dismissOnboarding() {
     // Missing provider/agent setup reopens on the next start; a dismissal only
     // hides it for this session.
+    resumeOnboarding = false;
     showOnboarding = false;
   }
+
+  $effect(() => {
+    if (resumeOnboarding && !workspace.showSettings) {
+      resumeOnboarding = false;
+      showOnboarding = true;
+    }
+  });
+
   /**
    * First run needs two things: a provider key and The Raven, the default
    * agent. A dismissed onboarding screen must not hide missing setup: if
@@ -598,8 +608,15 @@
 <Onboarding
   open={showOnboarding}
   onOpenSettings={() => {
+    resumeOnboarding = true;
     showOnboarding = false;
-    workspace.openSettings("keys");
+    workspace.openSettings("providers");
   }}
   onSkip={() => { dismissOnboarding(); }}
+  bots={workspace.bots}
+  officeCount={workspace.chatrooms.length}
+  onOfficeCreated={(room) => {
+    workspace.handleRoomCreated(room);
+    dismissOnboarding();
+  }}
 />

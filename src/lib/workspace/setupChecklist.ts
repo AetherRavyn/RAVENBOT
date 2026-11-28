@@ -7,6 +7,8 @@
  * tested without a Tauri host.
  */
 
+import { hasUsableModelProvider } from "./setup";
+
 export type SetupStepId = "provider" | "agent" | "office";
 
 export interface SetupFacts {
@@ -33,12 +35,11 @@ export interface SetupStep {
  * is enough for the setup step.
  */
 export function hasModelPath(facts: SetupFacts): boolean {
-  const providers = Array.isArray(facts.providers) ? facts.providers : [];
-  const localModels = Array.isArray(facts.ollamaModels) ? facts.ollamaModels : [];
-  const provider = facts.agent?.config?.model_provider ?? "";
-  const localAgent = provider === "ollama" || provider === "local";
-  if (localAgent) return localModels.length > 0;
-  return providers.length > 0 || localModels.length > 0;
+  return hasUsableModelProvider(
+    facts.agent,
+    facts.providers,
+    Array.isArray(facts.ollamaModels) ? facts.ollamaModels.length : 0,
+  );
 }
 
 export function setupSteps(facts: SetupFacts): SetupStep[] {

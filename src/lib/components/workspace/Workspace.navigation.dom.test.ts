@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { invoke } from "@tauri-apps/api/core";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -227,6 +227,28 @@ describe("workspace navigation", () => {
     window.dispatchEvent(new CustomEvent("open-settings", { detail: { provider: "ollama" } }));
     expect(workspace.settingsTab).toBe("local");
     expect(workspace.settingsProvider).toBe("ollama");
+  });
+
+  it("resumes first-run setup after provider Settings closes", async () => {
+    localStorage.setItem("raven.onboarding.language", "1");
+    const { getByLabelText } = render(Workspace);
+    await waitFor(() => expect(getByLabelText("Offices")).toBeTruthy());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    window.dispatchEvent(new CustomEvent("open-onboarding"));
+    const dialog = await waitFor(() =>
+      screen.getByRole("dialog", { name: "Connect a provider so the app can think" }),
+    );
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Open Settings" }));
+    expect(screen.queryByRole("dialog", { name: "Connect a provider so the app can think" })).toBeNull();
+    expect(workspace.showSettings).toBe(true);
+
+    workspace.showSettings = false;
+    await waitFor(() =>
+      expect(
+        screen.getByRole("dialog", { name: "Connect a provider so the app can think" }),
+      ).toBeTruthy(),
+    );
+    localStorage.clear();
   });
 
   it("keeps the open browser panel stable while switching office and agent", async () => {

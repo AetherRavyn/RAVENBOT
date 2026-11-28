@@ -188,21 +188,25 @@ appears after a delay:
 6. Confirm every binding in the sheet works on the current platform, including
    the displayed modifier key.
 
-## Manual first-run checklist check
+## Manual first-run flow check
 
 1. Start with a throwaway `RAVENBOT_HOME` that has no provider, no default
-   agent and no office. Dismiss the onboarding modal. Confirm Home still shows
-   **Set up RAVENBOT** with `0 of 3 complete`.
-2. Start Ollama with a tool-capable model, or add a cloud key in Settings. Close
-   Settings. Confirm the provider row completes and the count advances.
-3. Click the The Raven action. Confirm the onboarding flow opens and creates the
-   default agent; the row completes when it closes.
-4. Click **Create office**, choose a template, and create it. Confirm the office
-   opens, the row completes, and the checklist disappears.
-5. Restart the app with the same root. Confirm the checklist stays hidden.
-6. Point The Raven at Ollama, stop Ollama, and keep a cloud key saved. Confirm
+   agent and no office. Confirm the full-screen flow starts at **Choose your
+   language**, then continues to provider detection.
+2. Start Ollama with a tool-capable model, return to the flow, and choose the
+   local model. Confirm the provider step completes and the default-agent step
+   shows the selected `ollama/<model>`.
+3. Create The Raven. Confirm the flow advances to **Create your first office**
+   instead of sending anything or closing prematurely.
+4. Click **Create First Office**, choose a template, and create it. Confirm the
+   office opens and setup finishes.
+5. Repeat with a cloud key: open Settings from the provider step, add the key,
+   close Settings, and confirm the flow resumes on provider detection.
+6. Dismiss setup early. Confirm Home still shows **Set up RAVENBOT** with the
+   correct incomplete rows, and reopening the flow skips completed steps.
+7. Point The Raven at Ollama, stop Ollama, and keep a cloud key saved. Confirm
    the provider row is **not** marked done: a local agent needs a local model.
-7. Delete the only office and confirm the office row returns on Home without a
+8. Delete the only office and confirm the office row returns on Home without a
    restart.
 
 ## Manual background-task check
