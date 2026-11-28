@@ -70,18 +70,24 @@ right thread title.
 
 OpenBot has a first-class Tasks page with a cross-agent list, task ownership,
 approvals, undoable starts, and task conversations. RAVENBOT now has a **Tasks**
-rail destination backed by the durable `agent_tasks` ledger: target and owner
-identity, filtered states (active/failed/finished), the result or error, Open to
-the task thread, cooperative Cancel, a failed-task badge, and live refresh from
-`agent-task-changed`. Approvals, questions, office queues and budget alerts stay
-in the separate **Inbox** surface because they need a decision; tasks are work
-an agent already owns.
+rail destination backed by the durable `agent_tasks` ledger: target, owner and
+human-actor identity, filtered states (active/failed/finished), the result or
+error, Open to the task thread, cooperative Cancel, a failed-task badge, and
+live refresh from `agent-task-changed`. Approvals, questions, office queues and
+budget alerts stay in the separate **Inbox** surface because they need a
+decision; tasks are work an agent already owns.
 
 **User pain solved:** queued and delegated work no longer exists only as an
 event the owner agent can wait for; a person can see it across every agent.
 
-**Next slice:** undoable starts and task templates. The current view is
-read/stop, not a planner.
+**Task starts and templates — shipped.** Owners and operators can start durable
+work from **New task**, choosing an agent and either a blank brief or one of four
+localized templates (Code review, Research brief, Release check, Support
+triage). Templates only prefill editable fields. Creation is atomic and
+idempotent, uses Review by default, snapshots the workspace, and gives the
+confirmation toast an eight-second queued-start **Undo**. Undo is account/workspace
+bound and preserves the cancelled row/thread as history; if the scheduler already
+claimed the task, the UI says so rather than pretending no work happened.
 
 ### P0 — First-run flow that finishes the job — shipped
 
@@ -182,19 +188,18 @@ growth gate.
 - CI installs Chromium and runs `bun run test:visual`; local updates use
   `bun run test:visual:update`.
 
-## Recommended next three slices
+## Recommended next slices
 
-1. **Undoable task starts and task templates** — make background work easy to
-   launch and reverse without hiding the ledger.
-2. **Custom sidebar sections and cross-group drag** — let a large fleet organize
+1. **Custom sidebar sections and cross-group drag** — let a large fleet organize
    itself beyond the built-in Pinned/Waiting/Hidden groups.
-3. **Provider-native grounding** — carry provider citation payloads into the
+2. **Provider-native grounding** — carry provider citation payloads into the
    existing source-chip pipeline instead of only harvesting tool results.
 
 ## Verification
 
-- Rust workspace: 1,310 passed, 0 failed, 17 ignored across the current suite.
-- Frontend: 1,125 passed across 166 files.
-- Visual regression: 4 Playwright snapshots passed on Chromium.
+- Rust workspace: 1,319 passed, 0 failed, 17 ignored across the current suite.
+- Frontend: 1,152 passed across 170 files.
+- Locale parity: 3,184 keys in each of the twelve dictionaries.
+- Visual regression: 5 Playwright snapshots passed on Chromium.
 - `svelte-check`: 0 errors, 0 warnings.
 - Production build: clean.

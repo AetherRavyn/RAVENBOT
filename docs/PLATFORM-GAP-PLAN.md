@@ -111,7 +111,7 @@ now; if a real fleet shows payload pressure, move the bytes to
 
 **Shipped evidence:** `AvatarPicker.upload.dom.test.ts` covers a valid PNG,
 forged bytes, a >512 KB file, remove and the generated fallback; the six keys
-exist in all twelve locales; the full frontend suite passes at 1,125 tests.
+exist in all twelve locales; the full frontend suite passes at 1,152 tests.
 
 ### 1.2 Activity-aware avatars — `shipped`
 
@@ -345,8 +345,13 @@ waits on task transitions or messages; a timer wait is a deadline.
   `list_waits`, `close_wait`. All High risk; task target permission uses the
   same `delegate_to`/office-roster rule as `delegate`.
 - One owner; `browser` and `workspace:<absolute path>` are explicit locks. The
-  workspace lock is not a filesystem grant, and the target's real workspace
-  still comes from the task thread/office. At most four tasks run per process.
+  workspace lock is not a filesystem grant. Task runs use their creation-time
+  workspace snapshot, and the automatic workspace lock counts toward the
+  resource cap. At most four tasks run per process.
+- Owners/operators can start tasks from the Tasks composer with a client
+  idempotency key. Thread, prompt, workspace snapshot and task row commit
+  atomically; human starts get an eight-second queued Undo window bound to the
+  same account/workspace. Undo preserves the cancelled ledger/thread history.
 - A wait fires only from `state = 'waiting'` and is consumed only from
   `state = 'fired'`, so duplicate/racing events wake a run once. The task row
   and event payload are bounded; a missing/foreign/failed dependency fails the

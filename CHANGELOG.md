@@ -4,6 +4,34 @@ All notable changes to RAVENBOT are documented here.
 
 ## Unreleased
 
+### Undoable task starts and task templates
+
+- **A real New task composer.** The Tasks view now lets an owner or operator
+  choose an agent, write a title/instruction/expected result, request the shared
+  browser lock, and queue durable work with its own visible thread. Viewers,
+  unloaded roles, an empty fleet and an active kill switch cannot start work.
+- **Four localized templates.** Code review, Research brief, Release check and
+  Support triage prefill an editable brief; they never queue work on selection.
+  Every template string ships in all twelve locales.
+- **Deterministic queued-start Undo.** Human starts stay queued for eight
+  seconds. The confirmation toast can undo only that same account/workspace's
+  still-queued task; the conditional update races atomically with a scheduler
+  claim. Undo is a soft cancel: the cancelled ledger row, thread and prompt stay
+  visible, and a too-late undo says so instead of claiming success.
+- **Atomic and idempotent creation.** Thread, first prompt, workspace snapshot
+  and task row commit in one transaction. A client UUID plus request fingerprint
+  makes an ambiguous or concurrent IPC retry return the original task instead of
+  duplicating work; an edited retry requires an explicit new-task confirmation.
+  The implicit workspace lock counts toward the resource cap.
+- **Safety and correctness fixes.** Operators can use the task commands through
+  the central IPC gate. Task runs use their creation-time workspace, fail closed
+  if actor attribution cannot be written, and an explicit Review policy now
+  overrides process-global headless auto-allow.
+- **Tests and visual coverage.** Store, composer, toast action, role gating,
+  template, transaction rollback, reopen/undo, idempotency, resource-boundary,
+  actor-failure, workspace-snapshot and approval-policy tests; a fifth Playwright
+  snapshot covers the composer.
+
 ### Visual regression and token gates
 
 - **Real-browser snapshots.** Playwright captures the theme palette, provider

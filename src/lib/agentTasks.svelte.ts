@@ -50,6 +50,16 @@ export interface AgentTask {
 
 export type TaskFilter = "all" | "active" | "failed" | "finished";
 
+export interface CreateAgentTaskInput {
+  /** Client-generated idempotency key, stable across an IPC retry. */
+  taskId: string;
+  targetBotId: string;
+  title: string;
+  instruction: string;
+  expectedResult: string;
+  resources: string[];
+}
+
 /** Task states that are not yet over. */
 export function isActiveTask(state: AgentTaskState): boolean {
   return state === "queued" || state === "starting" || state === "running";
@@ -79,25 +89,78 @@ class AgentTasks {
   private refs = 0;
   private listening = false;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private refreshSeq = 0;
 
   async refresh(limit = 200): Promise<void> {
+    const request = ++this.refreshSeq;
     this.loading = true;
     try {
       const next = await invoke<AgentTask[]>("list_agent_tasks", { limit });
+      if (request !== this.refreshSeq) return;
       this.items = Array.isArray(next) ? next : [];
       this.error = null;
     } catch (error) {
+      if (request !== this.refreshSeq) return;
       // Keep the last list: a transient IPC failure should not make queued work
       // disappear from the only page that shows it.
       this.error = String(error);
     } finally {
-      this.loading = false;
+      if (request === this.refreshSeq) this.loading = false;
     }
   }
 
-  async cancel(taskId: string): Promise<boolean> {
+  async create(input: CreateAgentTaskInput): Promise<AgentTask> {
+    // Invalidate any older list response before the mutation so it cannot
+    // overwrite the row returned by this request.
+    this.refreshSeq += 1;
+    this.loading = false;
     try {
-      const cancelled = await invoke<boolean>("cancel_agent_task", { taskId });
+      const task = await invoke<AgentTask>("create_agent_task", {
+        taskId: input.taskId,
+        targetBotId: input.targetBotId,
+        title: input.title,
+        instruction: input.instruction,
+        expectedResult: input.expectedResult,
+        resources: input.resources,
+      });
+      this.items = [task, ...this.items.filter((item) => item.id !== task.id)];
+      this.error = null;
+      // Show the confirmation/Undo immediately. A slow list IPC must not eat
+      // the backend's queued-start grace period.
+      void this.refresh();
+      return task;
+    } catch (error) {
+      this.error = String(error);
+      throw error;
+    }
+  }
+
+  async undoStart(taskId: string): Promise<boolean> {
+    this.refreshSeq += 1;
+    this.loading = false;
+    try {
+      const undone = Boolean(await invoke<boolean>("undo_agent_task_start", { taskId }));
+      if (undone) {
+        this.items = this.items.map((task) =>
+          task.id === taskId
+            ? { ...task, state: "cancelled", error: "start undone from the Tasks view" }
+            : task,
+        );
+      }
+      void this.refresh();
+      return undone;
+    } catch (error) {
+      this.error = String(error);
+      throw error;
+    }
+  }
+
+  async cancel(taskId: string, reason?: string): Promise<boolean> {
+    try {
+      const cancelled = await invoke<boolean>(
+        "cancel_agent_task",
+        reason ? { taskId, reason } : { taskId },
+      );
       await this.refresh();
       return Boolean(cancelled);
     } catch (error) {

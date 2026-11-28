@@ -152,6 +152,10 @@ pub struct AgentTask {
     pub auto_allow: bool,
     /// `allow_all` or `review`; `None` inherits the target's mode.
     pub approval_policy: Option<String>,
+    /// Internal hash of a human request's client-supplied fields. Used to make
+    /// idempotent retries response-idempotent without exposing it over IPC.
+    #[serde(skip)]
+    pub request_fingerprint: Option<String>,
     pub result: Option<String>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -573,6 +577,7 @@ mod tests {
             depth: 1,
             auto_allow: false,
             approval_policy: None,
+            request_fingerprint: None,
             result: None,
             error: None,
             created_at: Utc::now(),

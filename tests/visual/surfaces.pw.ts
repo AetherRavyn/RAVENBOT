@@ -73,3 +73,14 @@ test("office workspace", async ({ page }) => {
   await settle(page);
   await expect(main).toHaveScreenshot("office.png");
 });
+
+test("task composer", async ({ page }) => {
+  await installVisualMocks(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Tasks", exact: true }).click();
+  await page.getByRole("button", { name: "New task", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "New task" });
+  await expect(dialog.getByText("Task templates", { exact: true })).toBeVisible();
+  await settle(page);
+  await expect(dialog).toHaveScreenshot("task-composer.png");
+});

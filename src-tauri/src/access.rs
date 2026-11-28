@@ -64,6 +64,9 @@ const OPERATOR_EXTRA: &[&str] = &[
     "decide_approval",
     "answer_question",
     "cancel_run",
+    "create_agent_task",
+    "undo_agent_task_start",
+    "cancel_agent_task",
     "pause_run",
     "resume_run",
     "run_routine_now",
@@ -191,6 +194,23 @@ mod tests {
         assert!(!role_allows("operator", "add_workspace_member"));
         assert!(!role_allows("operator", "set_workspace_member_role"));
         assert!(!role_allows("operator", "unknown_future_command"));
+    }
+
+    #[test]
+    fn task_commands_match_the_operator_boundary() {
+        for command in [
+            "create_agent_task",
+            "undo_agent_task_start",
+            "cancel_agent_task",
+        ] {
+            assert!(role_allows("owner", command), "{command}");
+            assert!(role_allows("operator", command), "{command}");
+            assert!(!role_allows("viewer", command), "{command}");
+            assert!(!role_allows("unknown", command), "{command}");
+        }
+        for role in ["owner", "operator", "viewer"] {
+            assert!(role_allows(role, "list_agent_tasks"), "{role}");
+        }
     }
 
     #[test]

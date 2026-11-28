@@ -263,6 +263,27 @@ appears after a delay:
     running task stops at its next boundary.
 14. Start a failing task. Confirm the Tasks rail badge counts it, and that the
     badge matches the failed rows in the view.
+15. Open **New task**. Choose each template and confirm it only prefills the
+    editable title, instruction and expected result; no task row appears until
+    **Start task** is pressed. Switch locale and confirm the template copy
+    changes with it.
+16. Choose an agent, edit the brief, optionally lock the shared browser, and
+    start the task. Confirm one queued row appears, names the human actor, and
+    opens a real `Task: …` thread whose first prompt contains the task id and
+    expected result.
+17. Immediately press **Undo** in the confirmation toast. Confirm the row becomes
+    cancelled, no run is created, and the task thread/prompt remain readable in
+    history. The cancelled row must not disappear.
+18. Start another task, wait until it leaves queued, then press Undo if the toast
+    is still present. Confirm RAVENBOT says it already started instead of
+    claiming success; use Open/Cancel to stop it deliberately.
+19. As an operator, confirm New task and Cancel work. As a viewer, confirm New
+    task and Cancel are disabled. Activate the kill switch and confirm a start
+    is rejected authoritatively even if the button was enabled from stale state.
+20. Start a task, close and reopen the app before the eight-second grace period
+    ends, and confirm it does not run early. Start a task and retry after an
+    uncertain IPC response; confirm the same task id returns one row/thread,
+    not duplicate work.
 
 ## Manual agent-template check
 

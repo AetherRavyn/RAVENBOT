@@ -284,8 +284,13 @@ write and delete apply without a restart. Nothing is downloaded.
   hex/Tailwind/CSS colour literals are baselined per file; new or increased
   counts fail. It runs as part of `npm run check` and CI.
 - `tests/visual/surfaces.pw.ts` — Playwright snapshots for the theme palette,
-  provider settings, agent chat and office workspace, with deterministic Tauri
-  fixtures and reduced motion.
+  provider settings, agent chat, office workspace and New task composer, with
+  deterministic Tauri fixtures and reduced motion.
+- `TaskComposer.dom.test.ts` and `TasksView.dom.test.ts` — template prefill,
+  editable validation, exact create payload, role/kill-switch gating, immediate
+  row updates and queued-start Undo.
+- `toast.test.ts` and `Toaster.dom.test.ts` — one bounded toast action, busy
+  protection, success dismissal and failure retention.
 - `type-scale.test.ts` — the 11px floor and the allowed size scale.
 - `no-component-styles.test.ts` — all styling stays in global CSS.
 - `no-inline-comments.test.ts` — template comments cannot add stray text.

@@ -7,10 +7,17 @@
 
 export type ToastKind = "success" | "error" | "info";
 
+export interface ToastAction {
+  label: string;
+  /** Return true to dismiss the toast, or false to keep it available. */
+  run: () => boolean | Promise<boolean>;
+}
+
 export interface Toast {
   id: number;
   kind: ToastKind;
   message: string;
+  action?: ToastAction;
 }
 
 type Listener = (toasts: Toast[]) => void;
@@ -24,10 +31,15 @@ function emit() {
   for (const listener of listeners) listener(snapshot);
 }
 
-/** Show a transient toast. Returns its id. */
-export function notify(message: string, kind: ToastKind = "info", ttlMs = 4000): number {
+/** Show a transient toast, optionally with one bounded action. Returns its id. */
+export function notify(
+  message: string,
+  kind: ToastKind = "info",
+  ttlMs = 4000,
+  action?: ToastAction,
+): number {
   const id = nextId++;
-  toasts = [...toasts, { id, kind, message }];
+  toasts = [...toasts, { id, kind, message, ...(action ? { action } : {}) }];
   emit();
   if (ttlMs > 0) {
     setTimeout(() => dismissToast(id), ttlMs);

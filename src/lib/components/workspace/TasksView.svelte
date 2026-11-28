@@ -3,9 +3,9 @@
    * The cross-agent task queue.
    *
    * This is the person-facing view of the durable `agent_tasks` ledger: work
-   * one agent queued for another, what state it reached, and the thread where
-   * it ran. It is deliberately read/stop, not a planner — starting a task is an
-   * agent decision, and the composer already has the conversation.
+   * queued across the fleet, what state it reached, and the thread where it ran.
+   * A person can start a reviewed task from a reusable brief and undo a queued
+   * start without deleting its honest ledger/thread history.
    */
   import { onMount } from "svelte";
   import {
@@ -15,6 +15,7 @@
     Clock,
     Loader2,
     Play,
+    Plus,
     RefreshCw,
     ShieldAlert,
     XCircle,
@@ -35,17 +36,24 @@
   import { sessionRole } from "$lib/sessionRole.svelte";
   import { requestThreadFocus } from "$lib/chat/messageFocus";
   import RavenAvatar from "$lib/components/RavenAvatar.svelte";
+  import TaskComposer from "$lib/components/workspace/TaskComposer.svelte";
   import { notify } from "$lib/toast";
 
   let filter = $state<TaskFilter>("all");
   let now = $state(Date.now());
   let cancelling = $state<string | null>(null);
+  let composing = $state(false);
+  let initialBotId = $state<string | null>(null);
 
   const filtered = $derived(agentTasks.items.filter((task) => taskMatchesFilter(task, filter)));
   const finishedCount = $derived(
     agentTasks.items.filter((task) => taskMatchesFilter(task, "finished")).length,
   );
-  const canCancel = $derived(sessionRole.role !== "viewer");
+  const canWrite = $derived(
+    sessionRole.loaded && (sessionRole.role === "owner" || sessionRole.role === "operator"),
+  );
+  const canStart = $derived(canWrite && workspace.bots.length > 0 && !workspace.killSwitchActive);
+  const canCancel = $derived(canWrite);
 
   onMount(() => {
     void agentTasks.refresh();
@@ -83,6 +91,34 @@
     } finally {
       cancelling = null;
     }
+  }
+
+  function openComposer() {
+    if (!canStart) return;
+    initialBotId = workspace.selectedBotId;
+    composing = true;
+  }
+
+  function taskCreated(task: AgentTask) {
+    composing = false;
+    filter = "all";
+    const name = botFor(task.target_bot_id)?.name || t("attention.agent");
+    notify(t("tasks.started", { title: task.title, name }), "success", 10_000, {
+      label: t("tasks.undo"),
+      run: async () => {
+        try {
+          const undone = await agentTasks.undoStart(task.id);
+          notify(
+            t(undone ? "tasks.undoDone" : "tasks.undoTooLate"),
+            undone ? "success" : "info",
+          );
+          return true;
+        } catch (error) {
+          notify(t("tasks.undoFailed", { error: String(error) }), "error");
+          return true;
+        }
+      },
+    });
   }
 
   function stateIcon(state: AgentTaskState) {
@@ -128,19 +164,31 @@
           {t("tasks.subtitle")}
         </p>
       </div>
-      <button
-        type="button"
-        class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--hairline)] bg-[var(--surface-1)] px-2.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
-        disabled={agentTasks.loading}
-        onclick={() => void agentTasks.refresh()}
-      >
-        {#if agentTasks.loading}
-          <Loader2 class="size-3.5 animate-spin" />
-        {:else}
-          <RefreshCw class="size-3.5" />
-        {/if}
-        {t("attention.refresh")}
-      </button>
+      <div class="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--brand)] px-2.5 text-[11px] font-semibold text-[var(--text-on-light)] hover:bg-[var(--brand-hover)] cursor-pointer disabled:opacity-50"
+          disabled={!canStart}
+          title={workspace.bots.length === 0 ? t("tasks.noAgents") : undefined}
+          onclick={openComposer}
+        >
+          <Plus class="size-3.5" />
+          {t("tasks.newTask")}
+        </button>
+        <button
+          type="button"
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--hairline)] bg-[var(--surface-1)] px-2.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+          disabled={agentTasks.loading}
+          onclick={() => void agentTasks.refresh()}
+        >
+          {#if agentTasks.loading}
+            <Loader2 class="size-3.5 animate-spin" />
+          {:else}
+            <RefreshCw class="size-3.5" />
+          {/if}
+          {t("attention.refresh")}
+        </button>
+      </div>
     </header>
 
     <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("tasks.title")}>
@@ -231,6 +279,9 @@
                 {#if task.owner_bot_id !== task.target_bot_id}
                   <span aria-hidden="true">·</span>
                   <span class="truncate">{t("tasks.from", { name: ownerLabel })}</span>
+                {:else if task.actor_name}
+                  <span aria-hidden="true">·</span>
+                  <span class="truncate">{t("tasks.by", { name: task.actor_name })}</span>
                 {/if}
                 <span aria-hidden="true">·</span>
                 <span>{relative(task)}</span>
@@ -285,4 +336,13 @@
       </div>
     {/if}
   </div>
+
+  {#if composing}
+    <TaskComposer
+      {initialBotId}
+      onClose={() => (composing = false)}
+      onCreate={(input) => agentTasks.create(input)}
+      onCreated={taskCreated}
+    />
+  {/if}
 </div>

@@ -6301,6 +6301,77 @@ async fn list_agent_tasks(
         .await
 }
 
+/// Queue a task from the person-facing Tasks view.
+///
+/// The target owns the ledger row, while the signed-in account/role is copied
+/// onto the eventual run. Review is the default approval policy; viewers and an
+/// active kill switch cannot start work. `task_id` is an idempotency key from
+/// the composer, so retrying an ambiguous IPC result cannot duplicate work.
+#[tauri::command]
+async fn create_agent_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    task_id: Uuid,
+    target_bot_id: Uuid,
+    title: String,
+    instruction: String,
+    expected_result: String,
+    resources: Option<Vec<String>>,
+) -> Result<ravenbot_core::agent_task::AgentTask, String> {
+    if state.role == "viewer" {
+        return Err("viewers cannot start tasks".to_string());
+    }
+    if state.runtime.kill_switch().is_triggered().await {
+        return Err("Kill switch active — tasks are paused".to_string());
+    }
+    let task = agent_tasks::create_user_task(
+        &state.db,
+        agent_tasks::UserTaskActor {
+            id: &state.account.id,
+            name: &state.account.username,
+            role: &state.role,
+            workspace_id: &state.workspace.id,
+        },
+        task_id,
+        target_bot_id,
+        &title,
+        &instruction,
+        &expected_result,
+        resources.as_deref().unwrap_or_default(),
+    )
+    .await?;
+    agent_tasks::emit_changed(&HostEvents::Tauri(app), &task);
+    Ok(task)
+}
+
+/// Undo only a still-queued human start. The conditional database update races
+/// atomically with a scheduler claim and never cancels another actor's task.
+#[tauri::command]
+async fn undo_agent_task_start(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    task_id: Uuid,
+) -> Result<bool, String> {
+    if state.role == "viewer" {
+        return Err("viewers cannot undo task starts".to_string());
+    }
+    let closed = ravenbot_db::agent_tasks::AgentTaskQueries::cancel_queued_by_actor(
+        state.db.pool(),
+        task_id,
+        &state.account.id,
+        &state.workspace.id,
+        "start undone from the Tasks view",
+        chrono::Utc::now(),
+    )
+    .await?;
+    if let Some(closed) = closed {
+        agent_tasks::emit_closed(&state.db, &HostEvents::Tauri(app), &closed).await;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Cancel one task from the Tasks view.
 ///
 /// A running task is cooperatively stopped at its next boundary; a queued or
@@ -6308,7 +6379,12 @@ async fn list_agent_tasks(
 /// the owner's `closed` event so an agent waiting on the task does not sit
 /// until its deadline.
 #[tauri::command]
-async fn cancel_agent_task(state: State<'_, AppState>, task_id: Uuid) -> Result<bool, String> {
+async fn cancel_agent_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    task_id: Uuid,
+    reason: Option<String>,
+) -> Result<bool, String> {
     if state.role == "viewer" {
         return Err("viewers cannot cancel tasks".to_string());
     }
@@ -6320,31 +6396,32 @@ async fn cancel_agent_task(state: State<'_, AppState>, task_id: Uuid) -> Result<
     if task.state.is_terminal() {
         return Ok(false);
     }
-    if let Some(run_id) = task.run_id {
-        state.runtime.request_cancel(run_id);
-    }
-    let closed = ravenbot_db::agent_tasks::AgentTaskQueries::cancel(
+    let reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("cancelled from the Tasks view")
+        .chars()
+        .take(500)
+        .collect::<String>();
+    let Some(closed) = ravenbot_db::agent_tasks::AgentTaskQueries::cancel(
         state.db.pool(),
         task.id,
         task.owner_bot_id,
-        "cancelled from the Tasks view",
+        &reason,
         chrono::Utc::now(),
     )
-    .await?;
-    if let Some(closed) = closed {
-        let event = closed.event_payload("closed", None);
-        let _ = ravenbot_db::agent_tasks::AgentWaitQueries::fire_matching(
-            state.db.pool(),
-            closed.owner_bot_id,
-            "task",
-            &event,
-            chrono::Utc::now(),
-        )
-        .await;
-        Ok(true)
-    } else {
-        Ok(false)
+    .await?
+    else {
+        return Ok(false);
+    };
+    // Commit the ledger transition before asking the run to stop. A database
+    // failure must not cancel a run whose task still appears active.
+    if let Some(run_id) = closed.run_id {
+        state.runtime.request_cancel(run_id);
     }
+    agent_tasks::emit_closed(&state.db, &HostEvents::Tauri(app), &closed).await;
+    Ok(true)
 }
 
 /// List recent runs for diagnostics, newest first.
@@ -11259,7 +11336,7 @@ async fn default_workspace_for(name: String) -> Result<String, String> {
 
 /// Pure path arithmetic: the folder is *derived* from the agent's name rather
 /// than created, so there is nothing here that can fail.
-fn default_workspace_for_impl(name: &str) -> String {
+pub(crate) fn default_workspace_for_impl(name: &str) -> String {
     ravenbot_core::office_workspace(name)
         .to_string_lossy()
         .to_string()
@@ -26079,6 +26156,8 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         get_bot,
         list_runs,
         list_agent_tasks,
+        create_agent_task,
+        undo_agent_task_start,
         cancel_agent_task,
         list_audit_entries,
         get_audit_retention,

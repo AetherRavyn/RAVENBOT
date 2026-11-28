@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { t } from "$lib/i18n";
+  import { workspace } from "$lib/workspace.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Input } from "$lib/components/ui/input";
   import { Label } from "$lib/components/ui/label";
@@ -17,6 +18,7 @@
     try {
       const status = await invoke("get_kill_switch_status");
       isActive = (status as any).state === "Triggered";
+      workspace.killSwitchActive = isActive;
       reason = (status as any).reason || "";
     } catch (e) {
       console.error("Failed to check kill switch status:", e);
@@ -28,6 +30,7 @@
     try {
       await invoke("trigger_kill_switch", { reason: triggerReason || "Manual trigger" });
       isActive = true;
+      workspace.killSwitchActive = true;
       reason = triggerReason || "Manual trigger";
       showConfirm = false;
       triggerReason = "";
@@ -43,6 +46,7 @@
     try {
       await invoke("release_kill_switch");
       isActive = false;
+      workspace.killSwitchActive = false;
       reason = "";
     } catch (e) {
       console.error("Failed to release kill switch:", e);

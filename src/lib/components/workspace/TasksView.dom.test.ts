@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { invoke, type InvokeArgs } from "@tauri-apps/api/core";
 import TasksView from "./TasksView.svelte";
 import { agentTasks, type AgentTask, type AgentTaskState } from "$lib/agentTasks.svelte";
@@ -8,12 +8,15 @@ import { workspace } from "$lib/workspace.svelte";
 import { sessionRole } from "$lib/sessionRole.svelte";
 import { setLocale } from "$lib/i18n";
 import { a11yViolations } from "$lib/test/a11y";
+import { dismissToast, subscribeToasts, type Toast } from "$lib/toast";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
 const invokeMock = vi.mocked(invoke);
 let tasks: AgentTask[] = [];
+let toasts: Toast[] = [];
+let unsubscribeToasts: (() => void) | null = null;
 
 function task(id: string, state: AgentTaskState, overrides: Partial<AgentTask> = {}): AgentTask {
   return {
@@ -52,11 +55,14 @@ function task(id: string, state: AgentTaskState, overrides: Partial<AgentTask> =
 describe("TasksView", () => {
   beforeEach(() => {
     cleanup();
+    unsubscribeToasts = subscribeToasts((next) => (toasts = next));
     setLocale("en");
     workspace.dest = "home";
     workspace.selectedBotId = null;
     workspace.selectedRoomId = null;
     sessionRole.role = "owner";
+    sessionRole.loaded = true;
+    workspace.killSwitchActive = false;
     workspace.bots = [
       { id: "bot-1", name: "Atlas", avatar_style: "raven-native" },
       { id: "bot-2", name: "Nova", avatar_style: "raven-native" },
@@ -74,18 +80,47 @@ describe("TasksView", () => {
         );
         return true;
       }
+      if (command === "create_agent_task") {
+        const input = args as Record<string, unknown>;
+        const created = task("new", "queued", {
+          owner_bot_id: String(input.targetBotId),
+          target_bot_id: String(input.targetBotId),
+          actor_name: "Operator",
+          title: String(input.title),
+          instruction: String(input.instruction),
+          expected_result: String(input.expectedResult),
+          resources: Array.isArray(input.resources) ? input.resources.map(String) : [],
+        });
+        tasks = [created, ...tasks];
+        return created;
+      }
+      if (command === "undo_agent_task_start") {
+        const id = String((args as Record<string, unknown> | undefined)?.taskId);
+        tasks = tasks.map((item) =>
+          item.id === id
+            ? { ...item, state: "cancelled" as const, error: "start undone from the Tasks view" }
+            : item,
+        );
+        return true;
+      }
       return null;
     });
   });
 
   afterEach(() => {
     cleanup();
+    for (const toast of toasts) dismissToast(toast.id);
+    unsubscribeToasts?.();
+    unsubscribeToasts = null;
+    toasts = [];
     agentTasks.items = [];
     agentTasks.error = null;
     workspace.dest = "home";
     workspace.selectedBotId = null;
     workspace.bots = [];
+    workspace.killSwitchActive = false;
     sessionRole.role = "owner";
+    sessionRole.loaded = false;
     vi.restoreAllMocks();
   });
 
@@ -134,6 +169,44 @@ describe("TasksView", () => {
     await waitFor(() => expect(container.textContent).toContain("Task a"));
     const cancel = screen.getByRole("button", { name: "Cancel — Task a" }) as HTMLButtonElement;
     expect(cancel.disabled).toBe(true);
+  });
+
+  it("starts a templated task and exposes a queued-start undo", async () => {
+    const { container } = render(TasksView);
+    await waitFor(() => expect(container.textContent).toContain("Task a"));
+    await fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    const dialog = screen.getByRole("dialog", { name: "New task" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: /Code review/ }));
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Start task" }));
+
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith(
+      "create_agent_task",
+      expect.objectContaining({ title: "Review a change", targetBotId: "bot-1" }),
+    ));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(container.textContent).toContain("Review a change");
+    expect(container.textContent).toContain("started by Operator");
+    expect(toasts.at(-1)?.action?.label).toBe("Undo");
+
+    await toasts.at(-1)?.action?.run();
+    await waitFor(() => expect(container.querySelector("[data-task-state='cancelled']")).not.toBeNull());
+    expect(invokeMock).toHaveBeenCalledWith("undo_agent_task_start", { taskId: "new" });
+  });
+
+  it("only enables starts for a loaded owner or operator with an agent", async () => {
+    sessionRole.role = "operator";
+    render(TasksView);
+    const start = screen.getByRole("button", { name: "New task" }) as HTMLButtonElement;
+    expect(start.disabled).toBe(false);
+
+    workspace.killSwitchActive = true;
+    await waitFor(() => expect(start.disabled).toBe(true));
+    workspace.killSwitchActive = false;
+    sessionRole.loaded = false;
+    await waitFor(() => expect(start.disabled).toBe(true));
+    sessionRole.loaded = true;
+    sessionRole.role = "viewer";
+    await waitFor(() => expect(start.disabled).toBe(true));
   });
 
   it("shows the empty state when a filter has no rows", async () => {

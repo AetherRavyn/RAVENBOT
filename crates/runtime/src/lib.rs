@@ -2201,9 +2201,15 @@ impl Runtime {
             .and_then(|policies| policies.get(&run_id).copied())
     }
 
-    /// Whether this run may run tools without any gate at all.
+    /// Whether this run may run tools without any gate at all. An explicit
+    /// per-run policy wins over process-global headless auto-allow: a Review
+    /// task must still park high-risk tools even when the daemon is in Full.
     fn auto_allow_for(&self, run_id: Uuid) -> bool {
-        self.auto_allow() || self.approval_policy_for(run_id) == Some(RunApprovalPolicy::AllowAll)
+        match self.approval_policy_for(run_id) {
+            Some(RunApprovalPolicy::AllowAll) => true,
+            Some(RunApprovalPolicy::Review) => false,
+            None => self.auto_allow(),
+        }
     }
 
     /// Install (or remove, with `None`) a provider override used by execute_run
@@ -5175,6 +5181,8 @@ impl Runtime {
                 depth: depth + 1,
                 auto_allow: self.auto_allow_for(run.id),
                 approval_policy,
+                request_fingerprint: None,
+                not_before: None,
             },
         )
         .await
@@ -6112,8 +6120,26 @@ impl Runtime {
     ) -> Vec<std::path::PathBuf> {
         let mut dirs: Vec<String> = Vec::new();
 
-        // 1) Per-bot override.
-        if let Some(dir) = bot
+        // 1) A task keeps the workspace snapshot it was queued with. Reading
+        // the bot's current config here would silently move a queued task after
+        // an agent settings edit, while its resource lock still named the old
+        // directory. Ordinary chats keep the per-bot override.
+        let task_workspace: Option<String> = sqlx::query_scalar(
+            "SELECT workspace FROM agent_tasks WHERE thread_id = ? AND workspace IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(thread_id.to_string())
+        .fetch_optional(self.db.pool())
+        .await
+        .ok()
+        .flatten();
+        if let Some(dir) = task_workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            dirs.push(dir.to_string());
+        } else if let Some(dir) = bot
             .config
             .working_folder
             .as_deref()
@@ -15718,10 +15744,63 @@ mod parity_tests {
     }
 
     #[tokio::test]
-    async fn review_policy_parks_a_high_risk_tool_instead_of_forcing_full() {
+    async fn queued_task_uses_its_creation_workspace_after_bot_config_changes() {
+        let db = temp_db().await;
+        let runtime = Runtime::new(db.clone());
+        let mut bot = Bot::new("Task Worker", "workspace snapshot test");
+        bot.config.working_folder = Some("/tmp/ravenbot-task-workspace-a".to_string());
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .expect("bot");
+        let thread = Thread::new_task(bot.id, "Task: workspace snapshot");
+        ravenbot_db::queries::ThreadQueries::create(db.pool(), &thread)
+            .await
+            .expect("thread");
+        let workspace = "/tmp/ravenbot-task-workspace-a".to_string();
+        ravenbot_db::agent_tasks::AgentTaskQueries::create(
+            db.pool(),
+            ravenbot_db::agent_tasks::NewAgentTask {
+                id: uuid::Uuid::new_v4(),
+                owner_bot_id: bot.id,
+                target_bot_id: bot.id,
+                owner_thread_id: None,
+                owner_run_id: None,
+                actor_id: Some("operator-1"),
+                actor_name: Some("Operator"),
+                actor_role: Some("operator"),
+                actor_workspace_id: Some("workspace-1"),
+                thread_id: Some(thread.id),
+                office_id: None,
+                title: "Workspace snapshot",
+                instruction: "Work in the original folder.",
+                expected_result: "",
+                resources: &["workspace:/tmp/ravenbot-task-workspace-a".to_string()],
+                depends_on: &[],
+                workspace: Some(&workspace),
+                depth: 0,
+                auto_allow: false,
+                approval_policy: Some("review"),
+                request_fingerprint: None,
+                not_before: None,
+            },
+        )
+        .await
+        .expect("task");
+
+        bot.config.working_folder = Some("/tmp/ravenbot-task-workspace-b".to_string());
+        ravenbot_db::queries::BotQueries::update(db.pool(), &bot)
+            .await
+            .expect("bot update");
+        let dirs = runtime.resolve_working_dirs(&bot, thread.id).await;
+        assert_eq!(dirs, vec![std::path::PathBuf::from(&workspace)]);
+    }
+
+    #[tokio::test]
+    async fn review_policy_parks_a_high_risk_tool_even_when_headless_is_full() {
         let _ = std::fs::remove_file("/tmp/ravenbot-review-parked");
         let db = temp_db().await;
         let runtime = Arc::new(Runtime::new(db.clone()));
+        runtime.set_auto_allow_approvals(true);
         let bot = Bot::new("Reviewed Office", "review policy test");
         ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
             .await

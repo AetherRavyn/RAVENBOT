@@ -381,6 +381,15 @@ impl ThreadQueries {
         pool: &SqlitePool,
         thread: &ravenbot_core::Thread,
     ) -> Result<(), sqlx::Error> {
+        let mut connection = pool.acquire().await?;
+        Self::create_on(&mut connection, thread).await
+    }
+
+    /// Create a thread on an existing transaction connection.
+    pub async fn create_on(
+        connection: &mut sqlx::SqliteConnection,
+        thread: &ravenbot_core::Thread,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO threads (id, bot_id, title, is_active, ephemeral, channel_id, kind, visible, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -395,7 +404,7 @@ impl ThreadQueries {
         .bind(thread.visible)
         .bind(thread.created_at.to_rfc3339())
         .bind(thread.updated_at.to_rfc3339())
-        .execute(pool)
+        .execute(&mut *connection)
         .await?;
         Ok(())
     }
@@ -516,11 +525,11 @@ impl ThreadQueries {
 pub struct MessageQueries;
 
 impl MessageQueries {
-    async fn has_message_sender_columns(pool: &SqlitePool) -> bool {
+    async fn has_message_sender_columns(connection: &mut sqlx::SqliteConnection) -> bool {
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'sender_bot_id'",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *connection)
         .await
         .unwrap_or(0)
             > 0
@@ -529,6 +538,15 @@ impl MessageQueries {
     /// Insert a message
     pub async fn insert(
         pool: &SqlitePool,
+        message: &ravenbot_core::Message,
+    ) -> Result<(), sqlx::Error> {
+        let mut connection = pool.acquire().await?;
+        Self::insert_on(&mut connection, message).await
+    }
+
+    /// Insert a message on an existing transaction connection.
+    pub async fn insert_on(
+        connection: &mut sqlx::SqliteConnection,
         message: &ravenbot_core::Message,
     ) -> Result<(), sqlx::Error> {
         let content = serde_json::to_string(&message.content)
@@ -542,7 +560,7 @@ impl MessageQueries {
             ravenbot_core::MessageRole::Tool => "tool",
         };
 
-        if Self::has_message_sender_columns(pool).await {
+        if Self::has_message_sender_columns(connection).await {
             sqlx::query(
                 "INSERT INTO messages (id, thread_id, role, content, attachments, sender_bot_id, sender_name, reply_to_id, context_used_tokens, context_window_tokens, context_compacted, context_system_tokens, context_tool_tokens, context_memory_tokens, context_message_tokens, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -563,7 +581,7 @@ impl MessageQueries {
             .bind(message.context_memory_tokens.map(|value| value as i64))
             .bind(message.context_message_tokens.map(|value| value as i64))
             .bind(message.created_at.to_rfc3339())
-            .execute(pool)
+            .execute(&mut *connection)
             .await?;
         } else {
             sqlx::query(
@@ -583,7 +601,7 @@ impl MessageQueries {
             .bind(message.context_memory_tokens.map(|value| value as i64))
             .bind(message.context_message_tokens.map(|value| value as i64))
             .bind(message.created_at.to_rfc3339())
-            .execute(pool)
+            .execute(&mut *connection)
             .await?;
         }
 

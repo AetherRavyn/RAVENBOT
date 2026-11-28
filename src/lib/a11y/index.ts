@@ -9,31 +9,45 @@
  * Trap focus within a container element
  */
 export function trapFocus(container: HTMLElement): () => void {
-  const focusableElements = container.querySelectorAll<HTMLElement>(
-    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-  );
-  
-  const firstElement = focusableElements[0];
-  const lastElement = focusableElements[focusableElements.length - 1];
+  function focusableElements(): HTMLElement[] {
+    return Array.from(container.querySelectorAll<HTMLElement>(
+      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+    )).filter((element) =>
+      !element.hasAttribute('disabled') &&
+      !element.hasAttribute('hidden') &&
+      element.getAttribute('aria-hidden') !== 'true'
+    );
+  }
 
   function handleTab(e: KeyboardEvent) {
     if (e.key !== 'Tab') return;
+    const elements = focusableElements();
+    const firstElement = elements[0];
+    const lastElement = elements[elements.length - 1];
+    if (!firstElement) {
+      container.focus();
+      e.preventDefault();
+      return;
+    }
+    if (!container.contains(document.activeElement)) {
+      firstElement.focus();
+      e.preventDefault();
+      return;
+    }
 
     if (e.shiftKey) {
-      if (document.activeElement === firstElement) {
-        lastElement?.focus();
+      if (document.activeElement === firstElement || document.activeElement === container) {
+        lastElement.focus();
         e.preventDefault();
       }
-    } else {
-      if (document.activeElement === lastElement) {
-        firstElement?.focus();
-        e.preventDefault();
-      }
+    } else if (document.activeElement === lastElement || document.activeElement === container) {
+      firstElement.focus();
+      e.preventDefault();
     }
   }
 
   container.addEventListener('keydown', handleTab);
-  firstElement?.focus();
+  focusableElements()[0]?.focus();
 
   return () => {
     container.removeEventListener('keydown', handleTab);

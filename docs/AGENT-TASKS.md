@@ -20,7 +20,9 @@ queued ──claim──▶ starting ──run row──▶ running ──outcom
 ```
 
 - **queued** — rowed, with a visible task thread and the first prompt already
-  written. It waits for dependencies and its resources.
+  written. It waits for dependencies and its resources. A human start also has
+  an internal `not_before` deadline eight seconds in the future so its Undo
+  action can win the scheduler race; agent-started tasks remain immediate.
 - **starting** — claimed by the host loop; the run row is being created.
 - **running** — the target agent is executing on the task thread.
 - **completed / failed / cancelled** — terminal. The result or error is stored
@@ -80,9 +82,11 @@ transition and waits for a terminal state or a message. Ask for
 - **Resource locks.** `browser` is one shared desktop lock.
   `workspace:<absolute path>` serializes tasks touching the same path. A
   workspace lock is only a lock; it does not grant filesystem access. The real
-  working directory still comes from the task thread and its office.
+  working directory comes from the task's creation-time workspace snapshot, so
+  editing an agent's current folder cannot silently move queued work.
   `start_task` also adds the thread's resolved workspace as a lock, so tasks in
   one office serialize; use a different workspace for genuinely parallel work.
+  The automatic workspace lock counts toward the 16-resource cap.
 - **Concurrency cap.** The process runs at most four tasks at once. The explicit
   locks, not the cap, are the correctness boundary.
 - **Depth cap.** A task is one handoff deep. Nested tasks and delegations share
@@ -137,6 +141,30 @@ read-only by those tools, not as the owner.
   thread, but the current run may not read it. The result explicitly says
   `delivery: "thread"` rather than pretending it was steered.
 
+## Human-started tasks
+
+The desktop **Tasks → New task** composer calls `create_agent_task` with a
+client-generated `task_id`, target bot, title, instruction, expected result and
+optional resources. The task id plus a canonical request fingerprint is an
+idempotency key: retrying an ambiguous or concurrent IPC result for the same
+account/workspace and fields returns the original row. If the draft changed, the
+composer requires an explicit **Start as new task** confirmation instead of
+silently running the old brief. Thread, first prompt, workspace snapshot and task
+row commit in one transaction, so a failed insert cannot leave an orphan
+conversation. The grace deadline is written after the transaction's first writes,
+and the UI shows Undo before waiting for a list refresh.
+
+Four localized templates — Code review, Research brief, Release check and
+Support triage — only prefill the editable form. Selecting one queues nothing.
+Human tasks default to Review, and an explicit per-run Review policy overrides
+process-global headless auto-allow.
+
+`undo_agent_task_start` conditionally cancels only a `queued` row with the same
+`actor_id` and `actor_workspace_id`. Its update races atomically with
+`claim_next`: either Undo wins or the task has started and Undo returns false.
+This is a soft cancel, not a transaction rollback. The cancelled row, task
+thread and first prompt remain visible; no run is created when Undo wins.
+
 ## Visibility
 
 The task thread is a real visible conversation for the target agent, titled
@@ -149,8 +177,11 @@ queued, starting, running, failed, completed and cancelled tasks with the
 target agent, owner, state, relative time and result/error. Filters split
 active, failed and finished work; Open jumps to the task thread, and Cancel
 cooperatively stops a running task (or closes a queued one) through
-`cancel_agent_task`. The rail shows a badge for failed tasks, and the view
-refreshes from `agent-task-changed` without polling.
+`cancel_agent_task`. Owners and operators can start work from blank or
+templated briefs, and the confirmation toast offers queued-start Undo. The row
+names the human actor for person-started tasks. The rail shows a badge for
+failed tasks, and the view refreshes immediately after mutations and from
+`agent-task-changed` without polling.
 
 The agent-facing tools still have no `list_tasks`; the owner agent should use
 `await_event` for work it started. A human has the Tasks view instead.
@@ -193,6 +224,9 @@ Automated:
 - `cargo test -p ravenbot-runtime await_event`
 - `cargo test -p ravenbot-runtime start_task`
 - `cargo test -p ravenbot agent_tasks::tests`
-- `npm test -- agentTasks.test.ts TasksView.dom.test.ts`
+- `cargo test -p ravenbot access::tests::task_commands_match_the_operator_boundary`
+- `cargo test -p ravenbot-runtime queued_task_uses_its_creation_workspace`
+- `cargo test -p ravenbot-runtime review_policy_parks_a_high_risk_tool_even_when_headless_is_full`
+- `npm test -- agentTasks.test.ts TasksView.dom.test.ts TaskComposer.dom.test.ts taskTemplates.test.ts toast.test.ts Toaster.dom.test.ts`
 
 Manual: see the background-task section in [LIVE-CHECKS.md](LIVE-CHECKS.md).

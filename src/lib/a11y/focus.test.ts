@@ -47,6 +47,35 @@ describe("trapFocus", () => {
     cleanup();
   });
 
+  it("recomputes the edges when a boundary control becomes disabled", () => {
+    const { container, first, last } = mount();
+    const cleanup = trapFocus(container);
+    last.disabled = true;
+    first.focus();
+    const backward = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    first.dispatchEvent(backward);
+    expect(backward.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(first);
+    expect(document.activeElement).not.toBe(last);
+    cleanup();
+  });
+
+  it("pulls focus back when a Tab starts outside the dialog", () => {
+    const { container, first, opener } = mount();
+    const cleanup = trapFocus(container);
+    opener.focus();
+    const forward = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    container.dispatchEvent(forward);
+    expect(forward.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(first);
+    cleanup();
+  });
+
   it("stops wrapping after cleanup", () => {
     const { container, first, last } = mount();
     const cleanup = trapFocus(container);

@@ -157,12 +157,15 @@ load is an error with a retry rather than an empty room.
 ### Background tasks, visible
 
 An agent can hand durable work to another agent (or itself) with a title,
-instruction, expected result, resource locks and dependencies. The **Tasks**
-rail shows that ledger across the fleet: queued, starting, running, failed,
-completed and cancelled rows, with the owner and target, the result or error,
-live updates from the task stream, a failed-task badge, Open to the task thread,
-and cooperative Cancel. The task loop is the same one the agent tools use; the
-view is a projection, not a second scheduler.
+instruction, expected result, resource locks and dependencies. A person can
+also use **New task** in the **Tasks** rail, starting from a blank brief or one
+of four localized templates. Human starts have an eight-second queued window
+with an **Undo** action; undo keeps the cancelled row and task thread as honest
+history. The rail shows queued, starting, running, failed, completed and
+cancelled work across the fleet, with actor/owner/target identity, live updates,
+a failed-task badge, Open to the task thread, and cooperative Cancel. The task
+loop is the same one the agent tools use; the view is a projection, not a second
+scheduler.
 
 ### Avatars that show the work
 
@@ -504,16 +507,16 @@ The design contracts are in [`docs/agent-harness.md`](docs/agent-harness.md) and
 RAVENBOT is tested at the boundaries that matter: the agent loop, approvals,
 sandboxing, persistence, provider failure, memory retrieval, and the UI.
 
-- **1,300+ Rust tests** across the workspace, including 275 Tauri library tests
-  plus 7 cross-tenant isolation tests, 259 runtime tests, 244 skill tests, 143
-  database tests, 103 core tests, 42 vision tests, 35 memory tests, 33 MCP
-  tests, and 40 remote-access tests.
-- **1,125 frontend tests** across 166 files. A gate rejects literal English
+- **1,319 Rust tests passed** across the workspace, with 17 opt-in/platform tests
+  ignored. This includes 283 Tauri library tests plus 7 cross-tenant isolation
+  tests, 261 runtime tests, 245 skill tests, 145 database tests, 103 core tests,
+  44 vision tests, 35 memory tests, 33 MCP tests, and 40 remote-access tests.
+- **1,152 frontend tests** across 170 files. A gate rejects literal English
   `aria-label` values, and axe checks cover 20+ surfaces; accessible names follow
-  the selected locale.
-- **Four browser visual snapshots** cover the theme palette, provider settings,
-  agent chat and office workspace. The UI gate also baselines existing raw
-  colour literals and fails on new or increased ones.
+  the selected locale. All twelve locales carry the same 3,184 keys.
+- **Five browser visual snapshots** cover the theme palette, provider settings,
+  agent chat, office workspace and New task composer. The UI gate also baselines
+  existing raw colour literals and fails on new or increased ones.
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets`,
   `npm run check`, `npm test`, and `npm run test:visual` are the local gates.
 - CI runs the Rust workspace, the Docker sandbox live test, frontend checks, the

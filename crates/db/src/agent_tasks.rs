@@ -5,12 +5,12 @@
 //! safe. A task is claimed exactly once, a wait fires exactly once, and a wait
 //! payload is consumed exactly once.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use ravenbot_core::agent_task::{
     self, AgentTask, AgentTaskState, AgentWait, AgentWaitState, MAX_DEPENDENCIES,
 };
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 /// Fields for a new task. The caller has already resolved the target bot and
@@ -36,6 +36,10 @@ pub struct NewAgentTask<'a> {
     pub depth: u32,
     pub auto_allow: bool,
     pub approval_policy: Option<&'a str>,
+    /// Hash of the human request fields, for idempotent conflict detection.
+    pub request_fingerprint: Option<&'a str>,
+    /// Earliest scheduler claim time. `None` keeps agent-started tasks immediate.
+    pub not_before: Option<DateTime<Utc>>,
 }
 
 /// Fields for a new wait.
@@ -80,6 +84,7 @@ struct TaskRow {
     depth: i64,
     auto_allow: i64,
     approval_policy: Option<String>,
+    request_fingerprint: Option<String>,
     result: Option<String>,
     error: Option<String>,
     created_at: String,
@@ -142,6 +147,7 @@ impl TaskRow {
             depth: self.depth.max(0) as u32,
             auto_allow: self.auto_allow != 0,
             approval_policy: self.approval_policy,
+            request_fingerprint: self.request_fingerprint,
             result: self.result,
             error: self.error,
             created_at: parse_dt(&self.created_at),
@@ -155,7 +161,7 @@ impl TaskRow {
 const TASK_COLUMNS: &str = "id, owner_bot_id, target_bot_id, owner_thread_id, owner_run_id, \
      actor_id, actor_name, actor_role, actor_workspace_id, thread_id, run_id, office_id, title, \
      instruction, expected_result, state, resources, depends_on, workspace, depth, auto_allow, \
-     approval_policy, result, error, created_at, started_at, completed_at, updated_at";
+     approval_policy, request_fingerprint, result, error, created_at, started_at, completed_at, updated_at";
 
 pub struct AgentTaskQueries;
 
@@ -163,6 +169,19 @@ impl AgentTaskQueries {
     /// Insert a queued task. The caller creates the task thread and the first
     /// message before this row, so a queued task already has a readable record.
     pub async fn create(pool: &SqlitePool, new: NewAgentTask<'_>) -> Result<AgentTask, String> {
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|error| format!("Could not acquire a task connection: {error}"))?;
+        Self::create_on(&mut connection, new).await
+    }
+
+    /// Transaction-aware insert used when the thread and first prompt must be
+    /// committed atomically with the ledger row.
+    pub async fn create_on(
+        connection: &mut SqliteConnection,
+        new: NewAgentTask<'_>,
+    ) -> Result<AgentTask, String> {
         let title = agent_task::validate_task_title(new.title)?;
         let instruction = agent_task::validate_task_instruction(new.instruction)?;
         let expected_result = agent_task::validate_expected_result(new.expected_result)?;
@@ -187,10 +206,10 @@ impl AgentTaskQueries {
              (id, owner_bot_id, target_bot_id, owner_thread_id, owner_run_id, actor_id,
               actor_name, actor_role, actor_workspace_id, thread_id, run_id, office_id, title,
               instruction, expected_result, state, resources, depends_on, workspace, depth,
-              auto_allow, approval_policy, result, error, created_at, started_at, completed_at,
-              updated_at)
+              auto_allow, approval_policy, request_fingerprint, result, error, created_at,
+              started_at, completed_at, updated_at, not_before)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'queued', ?, ?, ?, ?,
-                     ?, ?, NULL, NULL, ?, NULL, NULL, ?)",
+                     ?, ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?)",
         )
         .bind(id.to_string())
         .bind(new.owner_bot_id.to_string())
@@ -212,12 +231,17 @@ impl AgentTaskQueries {
         .bind(i64::from(new.depth))
         .bind(i64::from(new.auto_allow))
         .bind(new.approval_policy)
+        .bind(new.request_fingerprint)
         .bind(&now)
         .bind(&now)
-        .execute(pool)
+        .bind(
+            new.not_before
+                .map(|value| value.to_rfc3339_opts(SecondsFormat::Nanos, true)),
+        )
+        .execute(&mut *connection)
         .await
         .map_err(|error| format!("Could not create the task: {error}"))?;
-        Self::get(pool, id)
+        Self::get_on(connection, id)
             .await?
             .ok_or_else(|| "The created task could not be read back.".to_string())
     }
@@ -227,6 +251,20 @@ impl AgentTaskQueries {
         let row: Option<TaskRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(id.to_string())
             .fetch_optional(pool)
+            .await
+            .map_err(|error| format!("Could not read the task: {error}"))?;
+        Ok(row.map(TaskRow::into_domain))
+    }
+
+    /// Read a task on the same connection used by an uncommitted create.
+    pub async fn get_on(
+        connection: &mut SqliteConnection,
+        id: Uuid,
+    ) -> Result<Option<AgentTask>, String> {
+        let sql = format!("SELECT {TASK_COLUMNS} FROM agent_tasks WHERE id = ?");
+        let row: Option<TaskRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(id.to_string())
+            .fetch_optional(&mut *connection)
             .await
             .map_err(|error| format!("Could not read the task: {error}"))?;
         Ok(row.map(TaskRow::into_domain))
@@ -283,10 +321,12 @@ impl AgentTaskQueries {
     /// wins. The update is conditional, so two loops cannot claim the same row.
     pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> Result<ClaimBatch, String> {
         let sql = format!(
-            "SELECT {TASK_COLUMNS} FROM agent_tasks WHERE state = 'queued' \
+            "SELECT {TASK_COLUMNS} FROM agent_tasks \
+             WHERE state = 'queued' AND (not_before IS NULL OR not_before <= ?) \
              ORDER BY created_at ASC LIMIT 50"
         );
         let queued: Vec<TaskRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(now.to_rfc3339_opts(SecondsFormat::Nanos, true))
             .fetch_all(pool)
             .await
             .map_err(|error| format!("Could not read queued tasks: {error}"))?;
@@ -424,6 +464,43 @@ impl AgentTaskQueries {
         .execute(pool)
         .await
         .map_err(|error| format!("Could not close the task: {error}"))?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Self::get(pool, id).await
+    }
+
+    /// Undo a human start only while it is still queued and owned by the same
+    /// account/workspace. The conditional update races atomically with a claim:
+    /// either Undo wins, or the task has started and this returns `None`.
+    pub async fn cancel_queued_by_actor(
+        pool: &SqlitePool,
+        id: Uuid,
+        actor_id: &str,
+        actor_workspace_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AgentTask>, String> {
+        let reason = if reason.trim().is_empty() {
+            "start undone by its creator"
+        } else {
+            reason.trim()
+        };
+        let updated = sqlx::query(
+            "UPDATE agent_tasks
+             SET state = 'cancelled', error = ?, completed_at = ?, updated_at = ?
+             WHERE id = ? AND actor_id = ? AND actor_workspace_id = ?
+               AND state = 'queued'",
+        )
+        .bind(reason)
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(id.to_string())
+        .bind(actor_id)
+        .bind(actor_workspace_id)
+        .execute(pool)
+        .await
+        .map_err(|error| format!("Could not undo the task start: {error}"))?;
         if updated.rows_affected() == 0 {
             return Ok(None);
         }
@@ -974,6 +1051,8 @@ mod tests {
             depth: 1,
             auto_allow: false,
             approval_policy: None,
+            request_fingerprint: None,
+            not_before: None,
         }
     }
 
@@ -1057,6 +1136,8 @@ mod tests {
                 depth: 1,
                 auto_allow: false,
                 approval_policy: None,
+                request_fingerprint: None,
+                not_before: None,
             },
         )
         .await
@@ -1069,6 +1150,108 @@ mod tests {
             .unwrap()
             .expect("loaded");
         assert_eq!(loaded.actor_name.as_deref(), Some("Chat user"));
+    }
+
+    #[tokio::test]
+    async fn a_human_start_is_not_claimable_before_its_grace_deadline() {
+        let pool = db().await;
+        let (owner, target) = bots(&pool).await;
+        let thread = ravenbot_core::Thread::new_task(target, "Undoable task");
+        crate::queries::ThreadQueries::create(&pool, &thread)
+            .await
+            .expect("thread");
+        let ready_at = Utc::now() + chrono::Duration::seconds(30);
+        let mut new = new_task(owner, target, thread.id, &[], &[], "Undoable task");
+        new.request_fingerprint = Some("request-fingerprint");
+        new.not_before = Some(ready_at);
+        let task = AgentTaskQueries::create(&pool, new).await.expect("task");
+        let loaded = AgentTaskQueries::get(&pool, task.id)
+            .await
+            .expect("read")
+            .expect("task");
+        assert_eq!(
+            loaded.request_fingerprint.as_deref(),
+            Some("request-fingerprint")
+        );
+        let stored_deadline: (String,) =
+            sqlx::query_as("SELECT not_before FROM agent_tasks WHERE id = ?")
+                .bind(task.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("deadline");
+        assert!(stored_deadline.0.ends_with("Z"));
+        assert_eq!(stored_deadline.0.split('.').nth(1).unwrap().len(), 10);
+
+        assert!(AgentTaskQueries::claim_next(&pool, Utc::now())
+            .await
+            .expect("early claim")
+            .claimed
+            .is_none());
+        let claimed = AgentTaskQueries::claim_next(&pool, ready_at)
+            .await
+            .expect("later claim")
+            .claimed
+            .expect("task after grace");
+        assert_eq!(claimed.id, task.id);
+        assert_eq!(claimed.state, AgentTaskState::Starting);
+    }
+
+    #[tokio::test]
+    async fn queued_start_undo_is_actor_bound_and_keeps_the_ledger_row() {
+        let pool = db().await;
+        let (owner, target) = bots(&pool).await;
+        let task = queue(&pool, owner, target, "Undo me", &[], &[]).await;
+        sqlx::query("UPDATE agent_tasks SET actor_id = 'operator-1', actor_workspace_id = 'workspace-1' WHERE id = ?")
+            .bind(task.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("actor metadata");
+
+        assert!(AgentTaskQueries::cancel_queued_by_actor(
+            &pool,
+            task.id,
+            "operator-2",
+            "workspace-1",
+            "not yours",
+            Utc::now(),
+        )
+        .await
+        .expect("wrong actor")
+        .is_none());
+        assert!(AgentTaskQueries::cancel_queued_by_actor(
+            &pool,
+            task.id,
+            "operator-1",
+            "workspace-2",
+            "wrong workspace",
+            Utc::now(),
+        )
+        .await
+        .expect("wrong workspace")
+        .is_none());
+
+        let cancelled = AgentTaskQueries::cancel_queued_by_actor(
+            &pool,
+            task.id,
+            "operator-1",
+            "workspace-1",
+            "start undone",
+            Utc::now(),
+        )
+        .await
+        .expect("undo")
+        .expect("cancelled task");
+        assert_eq!(cancelled.state, AgentTaskState::Cancelled);
+        assert_eq!(cancelled.error.as_deref(), Some("start undone"));
+        assert!(AgentTaskQueries::claim_next(&pool, Utc::now())
+            .await
+            .expect("claim after undo")
+            .claimed
+            .is_none());
+        assert!(AgentTaskQueries::get(&pool, task.id)
+            .await
+            .expect("read")
+            .is_some());
     }
 
     #[tokio::test]
