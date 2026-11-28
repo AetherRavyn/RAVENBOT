@@ -17,6 +17,7 @@ vi.mock("$lib/toast", () => ({ notify: vi.fn() }));
 vi.mock("$lib/workspace.svelte", () => ({ workspace: { bots: [] } }));
 
 import ProjectsView from "./ProjectsView.svelte";
+import { requestProjectFileOpen, takeProjectFileOpen } from "$lib/workspace/projectFiles";
 
 const ROOT = "/projects/acme";
 
@@ -137,6 +138,23 @@ describe("ProjectsView viewer", () => {
       expect(container.querySelector(".proj__code")?.textContent).toContain('println!("hi")');
     });
     expect(container.querySelector(".proj__gutter")?.textContent).toBe("1\n2\n3\n4");
+  });
+
+  it("opens a file requested by the global palette", async () => {
+    const { container } = await openProjects();
+    requestProjectFileOpen({
+      projectId: "p1",
+      projectName: "Acme",
+      root: ROOT,
+      relativePath: "main.rs",
+      name: "main.rs",
+      sizeBytes: 32,
+      isBinary: false,
+    });
+    await waitFor(() => {
+      expect(container.querySelector(".proj__code")?.textContent).toContain('println!("hi")');
+    });
+    expect(takeProjectFileOpen()).toBeNull();
   });
 
   it("highlights the source it shows", async () => {

@@ -140,6 +140,20 @@ appears after a delay:
    the chat says to open RAVENBOT and that `answer <id> <text>` is refused.
 9. As a non-owner workspace role, confirm `submit_api_key_answer` is refused.
 
+## Manual global file-search check
+
+1. Configure an office and an agent with folders containing source files. Open
+   the command palette and search for a nested file by name and by path.
+2. Confirm the **Files** tab and All results show the project name, relative
+   path, and exact file; selecting one opens it in Projects.
+3. Confirm hidden files, `.git`, `node_modules`, build output and symlinks do
+   not appear. Add enough files to hit the scan budget and confirm the warning
+   says some matches were omitted.
+4. Open an unsaved edit, then choose another file from the palette. Confirm the
+   existing discard/save guard appears instead of dropping the draft.
+5. Search a missing/deleted project and confirm it fails honestly rather than
+   opening a stale file.
+
 ## Manual sidebar and shortcut check
 
 1. Pin one agent, trigger an approval/question on another, hide a third, and

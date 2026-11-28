@@ -4,6 +4,22 @@ All notable changes to RAVENBOT are documented here.
 
 ## Unreleased
 
+### Project files in global search
+
+- **A Files tab in the command palette.** The palette now searches configured
+  office and agent workspaces by file name and relative path, with a Files tab
+  and file results in All. Selecting a result opens the exact file in Projects.
+- **Bounded and local.** Roots come from project records, not the client. The
+  name-only walker skips hidden files, generated directories and symlinks,
+  never reads file contents, caps depth/entries/roots, and returns a truncation
+  flag instead of implying the short list is complete.
+- **Safe hand-off.** A pending open survives Projects mounting; an already-open
+  Projects view receives the event directly. The existing unsaved-edit guard
+  still applies before switching files.
+- **Tests.** Runtime search tests for name/path matching, hidden/generated and
+  symlink exclusion, and missing roots; palette and Projects DOM tests for the
+  open hand-off; an IPC bridge test for pending/live requests.
+
 ### Starter agent templates
 
 - **Four real roles.** The create-agent dialog can start from **Billing &

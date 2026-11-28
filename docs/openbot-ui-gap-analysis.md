@@ -144,13 +144,18 @@ The rail shows working and attention counts, and the **Inbox** is the list of
 pending approvals, questions, office queue rows and budget alerts behind those
 badges, with a jump to the owning office or thread.
 
-### P2 — Files and projects in global search
+### P2 — Files and projects in global search — shipped
 
-OpenBot searches files as well as messages and routines. The new RAVENBOT
-search covers messages, settings, agents, and offices, but not project files.
+OpenBot searches files as well as messages and routines. The RAVENBOT palette
+covered messages, settings, agents, and offices, but not project files.
 
-**Next slice:** index project files by name/path (not full content first) and add
-a Files tab with open/reveal actions.
+**User pain solved:** the palette now has a **Files** tab and file results in
+All. A name/path-only backend search reads only configured office/agent roots,
+skips hidden/generated directories and symlinks, never reads file contents, and
+reports when a depth/entry/root budget truncates the scan. Results carry the
+project and exact root-relative path; opening one mounts Projects when necessary
+and opens that file in the real viewer/editor. A pending open survives the view
+mount, and unsaved edits still use the existing discard/save guard.
 
 ### P2 — What’s new and recovery surfaces
 
@@ -172,16 +177,16 @@ surfaces; a token lint that rejects raw color literals in components.
 
 ## Recommended next three slices
 
-1. **Files and projects in global search** — makes the workspace findable
-   without leaving the palette.
-2. **What's New overlay + provider recovery card** — makes a broken key
+1. **What's New overlay + provider recovery card** — makes a broken key
    recoverable from the error the user actually sees.
-3. **Visual regression and token gates** — snapshot the palette, settings, chat,
+2. **Visual regression and token gates** — snapshot the palette, settings, chat,
    and office surfaces before a release.
+3. **Full-screen first-run sequence** — language choice, provider detection and
+   a single transition into the first office.
 
 ## Verification
 
-- Rust workspace: 1,306 passed, 0 failed, 17 ignored across the current suite.
-- Frontend: 1,100 passed across 161 files.
+- Rust workspace: 1,310 passed, 0 failed, 17 ignored across the current suite.
+- Frontend: 1,104 passed across 162 files.
 - `svelte-check`: 0 errors, 0 warnings.
 - Production build: clean.

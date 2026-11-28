@@ -68,6 +68,9 @@ describe("CommandPalette global search", () => {
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (command: string) => {
       if (command === "search_messages") return [hit];
+      if (command === "search_workspace_files") {
+        return { items: [], truncated: false, searchedRoots: 0, visitedEntries: 0 };
+      }
       throw new Error(`unexpected command ${command}`);
     });
   });
@@ -100,6 +103,48 @@ describe("CommandPalette global search", () => {
     });
     await fireEvent.click(option);
     expect(onOpenShortcuts).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens a project file from global search", async () => {
+    const fileHit = {
+      projectId: "office-1",
+      projectName: "Acme",
+      projectKind: "office",
+      root: "/projects/acme",
+      relativePath: "src/main.rs",
+      name: "main.rs",
+      sizeBytes: 42,
+      isBinary: false,
+    };
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "search_messages") return [];
+      if (command === "search_workspace_files") {
+        return {
+          items: [fileHit],
+          truncated: false,
+          searchedRoots: 1,
+          visitedEntries: 10,
+        };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    const opened = vi.fn();
+    const listener = (event: Event) => opened((event as CustomEvent).detail);
+    window.addEventListener("project-file-open", listener);
+    try {
+      render(CommandPalette, { props: props() });
+      await waitFor(() => expect(document.activeElement).toBe(searchInput()));
+      await fireEvent.input(searchInput(), { target: { value: "main" } });
+      const option = await waitFor(() => {
+        const element = document.getElementById("palette-item-file:office-1:src/main.rs");
+        expect(element).not.toBeNull();
+        return element!;
+      });
+      await fireEvent.click(option);
+      expect(opened).toHaveBeenCalledWith(fileHit);
+    } finally {
+      window.removeEventListener("project-file-open", listener);
+    }
   });
 
   it("accepts printable keys when focus is on the dialog shell", async () => {

@@ -10366,9 +10366,13 @@ struct Project {
 /// the one a user opens to see what the team did.
 #[tauri::command]
 async fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
+    collect_projects(state.db.pool()).await
+}
+
+async fn collect_projects(pool: &sqlx::SqlitePool) -> Result<Vec<Project>, String> {
     let mut projects: Vec<Project> = Vec::new();
 
-    let rooms = ravenbot_db::queries::ChatRoomQueries::list(state.db.pool())
+    let rooms = ravenbot_db::queries::ChatRoomQueries::list(pool)
         .await
         .map_err(|e| e.to_string())?;
     for room in rooms {
@@ -10390,7 +10394,7 @@ async fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, Strin
         });
     }
 
-    let bots = ravenbot_db::queries::BotQueries::list(state.db.pool())
+    let bots = ravenbot_db::queries::BotQueries::list(pool)
         .await
         .map_err(|e| e.to_string())?;
     for bot in bots {
@@ -10423,6 +10427,134 @@ async fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, Strin
         });
     }
     Ok(projects)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceFileMatch {
+    project_id: String,
+    project_name: String,
+    project_kind: String,
+    root: String,
+    relative_path: String,
+    name: String,
+    size_bytes: u64,
+    is_binary: bool,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceFileSearch {
+    items: Vec<WorkspaceFileMatch>,
+    truncated: bool,
+    searched_roots: usize,
+    visited_entries: usize,
+}
+
+const MAX_SEARCH_ROOTS: usize = 20;
+
+fn workspace_file_rank(name: &str, path: &str, needle: &str) -> u8 {
+    let name = name.to_ascii_lowercase();
+    let path = path.to_ascii_lowercase();
+    if name == needle {
+        0
+    } else if name.starts_with(needle) {
+        1
+    } else if name.contains(needle) {
+        2
+    } else if path.contains(needle) {
+        3
+    } else {
+        4
+    }
+}
+
+/// Search configured workspaces by file name and relative path.
+///
+/// The client supplies only text. Roots come from the office/agent records, so
+/// a search cannot be turned into an arbitrary whole-disk walk. The runtime's
+/// name-only walker skips hidden/generated directories and symlinks, never
+/// reads file contents, and reports when its budget truncated the scan.
+#[tauri::command]
+async fn search_workspace_files(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<WorkspaceFileSearch, String> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Ok(WorkspaceFileSearch::default());
+    }
+    if needle.chars().count() > 200 {
+        return Err("Search text must be 200 characters or fewer".to_string());
+    }
+    let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
+    let projects = collect_projects(state.db.pool()).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut result = WorkspaceFileSearch::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut seen_roots = std::collections::HashSet::new();
+        let mut roots = Vec::new();
+        for project in projects {
+            for raw in project.paths {
+                let root = ravenbot_core::expand_home(raw.trim());
+                let key = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                if !seen_roots.insert(key) {
+                    continue;
+                }
+                roots.push((
+                    project.id.clone(),
+                    project.name.clone(),
+                    project.kind.clone(),
+                    root,
+                ));
+            }
+        }
+        if roots.len() > MAX_SEARCH_ROOTS {
+            result.truncated = true;
+            roots.truncate(MAX_SEARCH_ROOTS);
+        }
+        for (project_id, project_name, project_kind, root) in roots {
+            let found = ravenbot_runtime::tree::search(&root, &needle, limit);
+            result.searched_roots += 1;
+            result.visited_entries += found.visited;
+            result.truncated |= found.truncated;
+            for entry in found.entries {
+                let key = format!("{}|{}", found.root, entry.path);
+                if !seen.insert(key) {
+                    continue;
+                }
+                result.items.push(WorkspaceFileMatch {
+                    project_id: project_id.clone(),
+                    project_name: project_name.clone(),
+                    project_kind: project_kind.clone(),
+                    root: found.root.clone(),
+                    relative_path: entry.path,
+                    name: entry.name,
+                    size_bytes: entry.size_bytes,
+                    is_binary: entry.is_binary,
+                });
+            }
+        }
+        result.items.sort_by(|left, right| {
+            workspace_file_rank(&left.name, &left.relative_path, &needle)
+                .cmp(&workspace_file_rank(
+                    &right.name,
+                    &right.relative_path,
+                    &needle,
+                ))
+                .then_with(|| {
+                    left.project_name
+                        .to_ascii_lowercase()
+                        .cmp(&right.project_name.to_ascii_lowercase())
+                })
+                .then_with(|| left.relative_path.cmp(&right.relative_path))
+        });
+        result.items.truncate(limit);
+        result
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Recent writes across every agent, newest first.
@@ -25839,6 +25971,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         summarize_workspace,
         default_workspace_for,
         list_projects,
+        search_workspace_files,
         file_change_totals,
         list_file_changes,
         list_recent_file_changes,

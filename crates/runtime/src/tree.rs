@@ -47,12 +47,15 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether the extension is one the tree must never render as text.
+    pub fn binary_extension(path: &Path) -> bool {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        BINARY_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+    }
+
     /// Whether this entry is worth a preview pane, and small enough to send.
     fn preview_text(path: &Path, size: u64) -> (Option<String>, bool) {
-        if BINARY_EXTENSIONS
-            .iter()
-            .any(|ext| path.to_string_lossy().to_ascii_lowercase().ends_with(ext))
-        {
+        if Self::binary_extension(path) {
             return (None, true);
         }
         // A megabyte of text in a list response is a megabyte per row, and the
@@ -109,9 +112,191 @@ const BINARY_EXTENSIONS: &[&str] = &[
 /// Hidden names skipped unless asked for.
 const ALWAYS_HIDDEN: &[&str] = &[".DS_Store", "Thumbs.db"];
 
+/// Search limits are wider than the tree's: a source path can be eight levels
+/// deep, and a real repository can hold more than the tree's 2,000 entries.
+/// The budget is still finite so a bad query cannot turn the UI into a whole-
+/// machine scan.
+const SEARCH_MAX_DEPTH: usize = 8;
+const SEARCH_MAX_ENTRIES: usize = 20_000;
+const SEARCH_MAX_MATCHES: usize = 200;
+
+/// Directories whose contents are generated or installed rather than authored.
+/// They are excluded before descending, so a `node_modules` match never crowds
+/// out the project's own source.
+const SEARCH_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "coverage",
+    "vendor",
+];
+
+/// A name/path-only file search. No file contents are read.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSearchResult {
+    pub root: String,
+    pub entries: Vec<Entry>,
+    pub missing: bool,
+    pub truncated: bool,
+    pub visited: usize,
+}
+
 /// Whether a name should be left out of the listing.
 fn is_hidden(name: &str, show_hidden: bool) -> bool {
     !show_hidden && name.starts_with('.')
+}
+
+/// Search files under one workspace by name and relative path.
+///
+/// Every whitespace-separated token must occur in the name or path. Hidden
+/// files, symlinks and generated directories are skipped; the result says when
+/// a depth or entry budget bit instead of pretending the short list is complete.
+pub fn search(root: &Path, query: &str, limit: usize) -> FileSearchResult {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut result = FileSearchResult {
+        root: canonical.to_string_lossy().into_owned(),
+        entries: Vec::new(),
+        missing: !canonical.is_dir(),
+        truncated: false,
+        visited: 0,
+    };
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() || result.missing {
+        return result;
+    }
+    let tokens: Vec<String> = needle.split_whitespace().map(str::to_string).collect();
+    let mut budget = SEARCH_MAX_ENTRIES;
+    search_walk(&canonical, &canonical, 0, &tokens, &mut budget, &mut result);
+
+    result.entries.sort_by(|left, right| {
+        search_rank(left, &needle)
+            .cmp(&search_rank(right, &needle))
+            .then_with(|| {
+                left.name
+                    .to_ascii_lowercase()
+                    .cmp(&right.name.to_ascii_lowercase())
+            })
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    result.entries.truncate(limit.clamp(1, SEARCH_MAX_MATCHES));
+    result
+}
+
+fn search_rank(entry: &Entry, needle: &str) -> u8 {
+    let name = entry.name.to_ascii_lowercase();
+    let path = entry.path.to_ascii_lowercase();
+    if name == needle {
+        0
+    } else if name.starts_with(needle) {
+        1
+    } else if name.contains(needle) {
+        2
+    } else if path.contains(needle) {
+        3
+    } else {
+        4
+    }
+}
+
+fn search_matches(path: &str, name: &str, tokens: &[String]) -> bool {
+    let path = path.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    tokens
+        .iter()
+        .all(|token| path.contains(token) || name.contains(token))
+}
+
+fn search_walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    tokens: &[String],
+    budget: &mut usize,
+    result: &mut FileSearchResult,
+) {
+    if depth >= SEARCH_MAX_DEPTH {
+        result.truncated = true;
+        return;
+    }
+    if *budget == 0 {
+        result.truncated = true;
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<(PathBuf, String)> = read
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (entry.path(), name)
+        })
+        .collect();
+    children.sort_by(|left, right| {
+        left.1
+            .to_ascii_lowercase()
+            .cmp(&right.1.to_ascii_lowercase())
+    });
+
+    for (path, name) in children {
+        if *budget == 0 {
+            result.truncated = true;
+            return;
+        }
+        if ALWAYS_HIDDEN.contains(&name.as_str()) || is_hidden(&name, false) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // A link is never descended into or returned: the search is scoped to
+        // real files under a workspace the user configured.
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        *budget -= 1;
+        result.visited += 1;
+        if meta.is_dir() {
+            if SEARCH_SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            search_walk(root, &path, depth + 1, tokens, budget, result);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !search_matches(&rel, &name, tokens) {
+            continue;
+        }
+        result.entries.push(Entry {
+            path: rel,
+            name,
+            is_dir: false,
+            is_link: false,
+            size_bytes: meta.len(),
+            preview: None,
+            is_binary: Entry::binary_extension(&path),
+        });
+    }
 }
 
 /// List `root` for the workspace browser.
@@ -371,6 +556,74 @@ mod tests {
             std::env::temp_dir().join(format!("ravenbot-tree-{tag}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn search_matches_file_names_and_paths_without_sending_contents() {
+        let root = temp_root("search-paths");
+        fs::create_dir_all(root.join("src/lib")).unwrap();
+        fs::write(root.join("src/lib/config.rs"), vec![0xff, 0xfe]).unwrap();
+        fs::write(root.join("README.md"), "not config").unwrap();
+
+        let result = search(&root, "CONFIG", 20);
+        assert!(!result.missing);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "src/lib/config.rs");
+        assert!(result.entries[0].preview.is_none());
+        assert_eq!(result.entries[0].size_bytes, 2);
+
+        let by_path = search(&root, "src lib", 20);
+        assert_eq!(by_path.entries[0].path, "src/lib/config.rs");
+        assert!(search(&root, "config missing", 20).entries.is_empty());
+    }
+
+    #[test]
+    fn search_skips_hidden_generated_and_linked_files() {
+        let root = temp_root("search-skip");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(root.join("node_modules/pkg/main.rs"), "generated").unwrap();
+        fs::write(root.join(".hidden.rs"), "hidden").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = root
+                .parent()
+                .unwrap()
+                .join(format!("ravenbot-tree-outside-{}", uuid::Uuid::new_v4()));
+            fs::write(&outside, "outside").unwrap();
+            let _ = std::os::unix::fs::symlink(&outside, root.join("linked.rs"));
+            let result = search(&root, "outside", 20);
+            assert!(result.entries.is_empty(), "a symlink escaped the workspace");
+            let _ = fs::remove_file(outside);
+        }
+
+        let result = search(&root, "main.rs", 20);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "src/main.rs");
+    }
+
+    #[test]
+    fn search_reports_a_missing_root_distinct_from_no_matches() {
+        let root = temp_root("search-gone");
+        let result = search(&root.join("not-created"), "anything", 20);
+        assert!(result.missing);
+        assert!(result.entries.is_empty());
+    }
+
+    #[test]
+    fn search_reports_when_the_depth_budget_hides_files() {
+        let root = temp_root("search-depth");
+        let mut deep = root.clone();
+        for _ in 0..=SEARCH_MAX_DEPTH {
+            deep = deep.join("level");
+            fs::create_dir_all(&deep).unwrap();
+        }
+        fs::write(deep.join("deep.rs"), "too deep").unwrap();
+        let result = search(&root, "deep.rs", 20);
+        assert!(result.truncated);
+        assert!(result.entries.is_empty());
     }
 
     #[test]

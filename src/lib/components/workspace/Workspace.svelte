@@ -45,6 +45,7 @@
   import { prefersReducedMotion, keyboardShortcuts } from "$lib/a11y";
   import { getStoredTheme, subscribeTheme, type ThemeDefinition } from "$lib/theme";
   import { startThemePaletteSync } from "$lib/themePalette";
+  import { onProjectFileOpen } from "$lib/workspace/projectFiles";
   import { resolveTargetBotId } from "$lib/workspace/targetBot";
   import { needsDefaultAgentSetup } from "$lib/workspace/setup";
 
@@ -266,6 +267,7 @@
     window.addEventListener("office-updated", handleOfficeUpdated);
     window.addEventListener("bots-changed", handleBotsChanged);
     window.addEventListener("fleet-changed", handleFleetChanged);
+    const unlistenProjectFile = onProjectFileOpen(() => workspace.goto("projects"));
 
     return () => {
       fleetActivity.stop();
@@ -291,6 +293,7 @@
       window.removeEventListener("office-updated", handleOfficeUpdated);
       window.removeEventListener("bots-changed", handleBotsChanged);
       window.removeEventListener("fleet-changed", handleFleetChanged);
+      unlistenProjectFile();
     };
   });
 </script>

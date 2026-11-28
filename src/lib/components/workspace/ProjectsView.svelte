@@ -26,6 +26,12 @@
   import { t } from "$lib/i18n";
   import { notify } from "$lib/toast";
   import { workspace } from "$lib/workspace.svelte";
+  import {
+    onProjectFileOpen,
+    queueProjectFileOpen,
+    takeProjectFileOpen,
+    type ProjectFileTarget,
+  } from "$lib/workspace/projectFiles";
   import MarkdownRenderer from "$lib/components/MarkdownRenderer.svelte";
   import DiffView from "$lib/components/workspace/DiffView.svelte";
   import { buildTree, fmtBytes, type Entry, type Tree, type TreeNode } from "$lib/workspace/tree";
@@ -220,7 +226,15 @@
   let diagnosticsEl = $state<HTMLElement | null>(null);
 
   onMount(() => {
-    void load();
+    const unlisten = onProjectFileOpen((target) => {
+      takeProjectFileOpen();
+      void openSearchTarget(target);
+    });
+    void load().finally(() => {
+      const pending = takeProjectFileOpen();
+      if (pending) void openSearchTarget(pending);
+    });
+    return unlisten;
   });
 
   $effect(() => {
@@ -344,9 +358,47 @@
     }
   }
 
+  /**
+   * Open a file requested by the global palette.
+   *
+   * The search result already carries the configured project/root and the
+   * entry metadata, so the view can open the exact file even when the normal
+   * tree's 2,000-entry cap did not include it. If the project list is still
+   * loading, the target is queued and consumed after `load()` resolves.
+   */
+  async function openSearchTarget(target: ProjectFileTarget) {
+    const project = projects.find((item) => item.id === target.projectId);
+    if (!project) {
+      if (projects.length === 0 && loading) queueProjectFileOpen(target);
+      else notify(t("projects.searchTargetMissing"), "error");
+      return;
+    }
+    openProjects = new Set([...openProjects, project.id]);
+    const key = treeKey(project, target.root);
+    if (!trees[key]) await loadTree(project, target.root);
+    const existing = trees[key]?.entries.find((entry) => entry.path === target.relativePath);
+    const entry: Entry = existing ?? {
+      path: target.relativePath,
+      name: target.name,
+      isDir: false,
+      isLink: false,
+      sizeBytes: target.sizeBytes,
+      preview: null,
+      isBinary: target.isBinary,
+    };
+    const next = new Set(openDirs);
+    const parts = target.relativePath.split("/");
+    for (let index = 1; index < parts.length; index += 1) {
+      next.add(`${key}|${parts.slice(0, index).join("/")}`);
+    }
+    openDirs = next;
+    const openTarget: OpenFile = { treeKey: key, root: target.root, entry };
+    if (dirty) pendingIntent = { type: "open", target: openTarget };
+    else await openFile(openTarget);
+  }
+
   const fullPath = (target: OpenFile) =>
     `${target.root.replace(/\/+$/, "")}/${target.entry.path}`;
-
   const isMarkdown = (name: string) => /\.mdx?$/i.test(name);
 
   /** The previewable media type for a file name, or null for raw binary. */

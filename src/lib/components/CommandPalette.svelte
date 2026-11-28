@@ -4,6 +4,11 @@
   import { rememberFocus } from "$lib/a11y";
   import { t, type TranslationKey } from "$lib/i18n";
   import { highlightParts, matchesQuery } from "$lib/search/highlight";
+  import {
+    requestProjectFileOpen,
+    searchWorkspaceFiles,
+    type WorkspaceFileHit,
+  } from "$lib/workspace/projectFiles";
   import { cn } from "$lib/utils.js";
   import {
     Activity,
@@ -14,6 +19,8 @@
     CornerDownLeft,
     Cpu,
     DollarSign,
+    FileSearch,
+    FileText,
     GitBranch,
     Globe,
     Inbox,
@@ -86,8 +93,8 @@
     onOpenMessage,
   }: Props = $props();
 
-  type ResultKind = "agent" | "office" | "message" | "settings" | "action";
-  type Tab = "all" | "agents" | "offices" | "messages" | "settings";
+  type ResultKind = "agent" | "office" | "message" | "file" | "settings" | "action";
+  type Tab = "all" | "agents" | "offices" | "messages" | "files" | "settings";
 
   interface SearchResult {
     key: string;
@@ -121,12 +128,20 @@
   let messageSeq = 0;
   let messageTimer: ReturnType<typeof setTimeout> | null = null;
   let messageRetry = $state(0);
+  let fileHits = $state<WorkspaceFileHit[]>([]);
+  let fileLoading = $state(false);
+  let fileError = $state<string | null>(null);
+  let fileTruncated = $state(false);
+  let fileSeq = 0;
+  let fileTimer: ReturnType<typeof setTimeout> | null = null;
+  let fileRetry = $state(0);
 
   const tabs: { id: Tab; labelKey: string }[] = [
     { id: "all", labelKey: "palette.tabAll" },
     { id: "agents", labelKey: "palette.tabAgents" },
     { id: "offices", labelKey: "palette.tabOffices" },
     { id: "messages", labelKey: "palette.tabMessages" },
+    { id: "files", labelKey: "palette.tabFiles" },
     { id: "settings", labelKey: "palette.tabSettings" },
   ];
 
@@ -402,6 +417,23 @@
       : [],
   );
 
+  const fileResults = $derived(
+    tab === "all" || tab === "files"
+      ? fileHits.slice(0, tab === "files" ? 30 : 8).map(
+          (hit): SearchResult => ({
+            key: `file:${hit.projectId}:${hit.relativePath}`,
+            kind: "file",
+            title: hit.name,
+            subtitle: hit.relativePath,
+            badge: hit.projectName,
+            icon: FileText,
+            keywords: hit.relativePath,
+            run: () => requestProjectFileOpen(hit),
+          }),
+        )
+      : [],
+  );
+
   const settingsResults = $derived(
     tab === "settings" || query.trim()
       ? settingsLinks
@@ -437,6 +469,9 @@
     }
     if (tab === "all" || tab === "messages") {
       result.push({ key: "messages", label: t("palette.tabMessages"), items: messageResults });
+    }
+    if (tab === "all" || tab === "files") {
+      result.push({ key: "files", label: t("palette.tabFiles"), items: fileResults });
     }
     if (tab === "settings" || (tab === "all" && query.trim())) {
       result.push({ key: "settings", label: t("palette.tabSettings"), items: settingsResults });
@@ -474,6 +509,7 @@
     agents: bots.length,
     offices: chatrooms.length,
     messages: messageHits.length,
+    files: fileHits.length,
     settings: settingsLinks.length + quickActions.length,
   });
 
@@ -486,6 +522,10 @@
       messageHits = [];
       messageError = null;
       messageLoading = false;
+      fileHits = [];
+      fileError = null;
+      fileLoading = false;
+      fileTruncated = false;
       // WebKitGTK can drop the first focus call while the conditional overlay
       // is still being inserted, which leaves the palette open but unable to
       // receive typing. Focus after the DOM update and once more after paint.
@@ -499,6 +539,10 @@
       messageHits = [];
       messageError = null;
       messageLoading = false;
+      fileHits = [];
+      fileError = null;
+      fileLoading = false;
+      fileTruncated = false;
     }
   });
 
@@ -539,6 +583,53 @@
       if (messageTimer) {
         clearTimeout(messageTimer);
         messageTimer = null;
+      }
+    };
+  });
+
+  $effect(() => {
+    if (!open) {
+      fileSeq += 1;
+      return;
+    }
+    void fileRetry;
+    const needle = query.trim();
+    const wantsFiles = tab === "all" || tab === "files";
+    if (!wantsFiles || needle.length < 2) {
+      fileSeq += 1;
+      fileHits = [];
+      fileError = null;
+      fileLoading = false;
+      fileTruncated = false;
+      return;
+    }
+    const seq = ++fileSeq;
+    if (fileTimer) clearTimeout(fileTimer);
+    fileHits = [];
+    fileError = null;
+    fileTruncated = false;
+    fileTimer = setTimeout(async () => {
+      fileLoading = true;
+      fileError = null;
+      try {
+        const result = await searchWorkspaceFiles(needle, tab === "files" ? 50 : 8);
+        if (seq === fileSeq) {
+          fileHits = result.items;
+          fileTruncated = result.truncated;
+        }
+      } catch (error) {
+        if (seq === fileSeq) {
+          fileHits = [];
+          fileError = String(error);
+        }
+      } finally {
+        if (seq === fileSeq) fileLoading = false;
+      }
+    }, 220);
+    return () => {
+      if (fileTimer) {
+        clearTimeout(fileTimer);
+        fileTimer = null;
       }
     };
   });
@@ -710,6 +801,28 @@
         </div>
       {/if}
 
+      {#if (tab === "all" || tab === "files") && query.trim().length >= 2 && (fileLoading || fileError || fileTruncated)}
+        <div class="flex items-center gap-2 border-b border-[var(--hairline)] bg-[var(--surface-0)] px-4 py-1.5 text-[11px] text-[var(--text-muted)]" role="status">
+          {#if fileLoading}
+            <Loader2 class="size-3 animate-spin" />
+            {t("palette.searchingFiles")}
+          {:else if fileError}
+            <span class="text-[var(--danger-text)]">{t("palette.fileSearchFailed")}</span>
+            <button
+              type="button"
+              class="ml-auto flex items-center gap-1 rounded-md border border-[var(--hairline)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--surface-2)]"
+              onclick={() => (fileRetry += 1)}
+            >
+              <RefreshCw class="size-3" />
+              {t("palette.retry")}
+            </button>
+          {:else}
+            <FileSearch class="size-3 shrink-0" />
+            {t("palette.fileSearchTruncated")}
+          {/if}
+        </div>
+      {/if}
+
       <div
         id="palette-results"
         role="listbox"
@@ -724,6 +837,9 @@
             {#if tab === "messages" && query.trim().length < 2}
               <p class="mt-1 text-xs font-semibold text-[var(--text-secondary)]">{t("palette.tabMessages")}</p>
               <p class="text-[11px] text-[var(--text-muted)]">{t("palette.messagesHint")}</p>
+            {:else if tab === "files" && query.trim().length < 2}
+              <p class="mt-1 text-xs font-semibold text-[var(--text-secondary)]">{t("palette.tabFiles")}</p>
+              <p class="text-[11px] text-[var(--text-muted)]">{t("palette.filesHint")}</p>
             {:else if query.trim()}
               <p class="mt-1 text-xs font-semibold text-[var(--text-secondary)]">
                 {t("palette.noResults", { query: query.trim() })}
