@@ -242,10 +242,16 @@ provider matrix are documented in [HOSTED-SEARCH-SPEC.md](HOSTED-SEARCH-SPEC.md)
 
 ## Next candidate
 
-Release readiness and human/platform acceptance: repackage the current source,
-then exercise live microphone/voice, real IdP SSO/SCIM, external messaging, and
-Wayland/macOS island behavior. Live OpenRouter hosted-search acceptance with
-real credentials is also still required.
+Release preparation is complete for `0.3.0`: manifests and changelog are
+parity-checked, HTTP user agents and the SBOM derive their version from package
+metadata, the Linux raw binary and AppImage were built, checksums verified, and
+both passed a 20-second Wayland smoke run. The release workflow now pins the
+AppImage runtime by SHA-256.
+
+Remaining work needs approval or platform access: publish the signed tag and
+full CI matrix, then exercise live microphone/voice, real IdP SSO/SCIM,
+external messaging, and Wayland/macOS island behavior. Live OpenRouter
+hosted-search acceptance with real credentials is also still required.
 
 ## Verification
 
@@ -256,3 +262,6 @@ real credentials is also still required.
 - `svelte-check`: 0 errors, 0 warnings.
 - Clippy: completed with only the existing Rust 1.100 report-only warnings.
 - Production build: clean.
+- Release prep: `0.3.0` Linux raw binary and AppImage built; SHA-256 and SBOM
+  verified; both passed a 20-second Wayland smoke run. The AppImage runtime is
+  pinned to checksum-verified `20251108`.

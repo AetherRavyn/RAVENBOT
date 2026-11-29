@@ -71,7 +71,10 @@ impl Skill for BrowserSkill {
                 // Real navigation: fetch + readable text extraction (no stub)
                 let res = client
                     .get(url.clone())
-                    .header("User-Agent", "RAVENBOT/1.0")
+                    .header(
+                        "User-Agent",
+                        concat!("RAVENBOT/", env!("CARGO_PKG_VERSION")),
+                    )
                     .send()
                     .await
                     .map_err(|e| SkillError::Network(e.to_string()))?;

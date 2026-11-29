@@ -1,6 +1,6 @@
 [package]
 name = "ravenbot"
-version = "0.2.0"
+version = "0.3.0"
 description = "RAVENBOT - A Sovereign, Local-First, Rust-Native Multi-Agent Desktop OS"
 authors = ["you"]
 edition = "2021"

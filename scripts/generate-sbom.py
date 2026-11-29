@@ -19,6 +19,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CARGO_LOCK = ROOT / "Cargo.lock"
 NPM_LOCK = ROOT / "package-lock.json"
+PACKAGE_JSON = ROOT / "package.json"
+
+
+def app_version() -> str:
+    package = json.loads(PACKAGE_JSON.read_text(encoding="utf-8"))
+    version = package.get("version")
+    if not isinstance(version, str) or not version:
+        raise ValueError("package.json must contain a non-empty version")
+    return version
 
 
 def cargo_components() -> list[dict]:
@@ -96,7 +105,7 @@ def main() -> int:
             "component": {
                 "type": "application",
                 "name": "RAVENBOT",
-                "version": "0.2.0",
+                "version": app_version(),
             },
         },
         "components": components,

@@ -1,13 +1,13 @@
 {
   "name": "ravenbot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "",
   "type": "module",
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && node scripts/check-ui-foundation.mjs && node scripts/check-aria-labels.mjs && node scripts/check-no-payments.mjs",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && node --test scripts/check-release-version.test.mjs && node scripts/check-release-version.mjs && node scripts/check-ui-foundation.mjs && node scripts/check-aria-labels.mjs && node scripts/check-no-payments.mjs",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "test": "vitest run",
     "test:visual": "playwright test",

@@ -2,7 +2,40 @@
 
 All notable changes to RAVENBOT are documented here.
 
-## Unreleased
+## 0.3.0 — 2026-11-29
+
+### Explicit hosted web search and inline citations
+
+- **Explicit and cost-bounded.** Owners can set an agent default; owners and
+  operators can opt a run or task in. Viewers cannot start paid work. OpenRouter
+  uses `openrouter:web_search` pinned to Exa, with two searches per request, five
+  total results per request, low context and four searches per run.
+- **Provider-honest failures.** Always-on Perplexity, search-only, `:online` and
+  automatic-router models are rejected because search-off cannot be guaranteed.
+  Unsupported providers and ungrounded fallbacks fail clearly. Utility calls stay
+  search-off and local search tools are suppressed during hosted search.
+- **Durable accounting and policy.** Migration 086 snapshots policy on runs and
+  tasks. Search usage/cost is recorded, the remaining allowance is checkpointed
+  before tools run, and pause/crash resume cannot refresh the cap.
+- **Prominent citations.** Valid provider offsets render as accessible inline
+  source buttons in chat and office lanes, survive persistence and resolve only
+  against the final validated source list. Office posts copy anchors only when
+  the node text is identical.
+- **Coverage.** Provider wire/replay tests, policy/role/fallback/accounting tests,
+  renderer and office persistence tests, twelve-locale parity and refreshed
+  chat/office/task visual baselines.
+
+### Provider-native grounding
+
+- **Native citation preservation.** OpenAI/OpenRouter citation annotations are
+  validated, deduplicated with provider priority and retained through streaming,
+  tool rounds and incomplete streams.
+- **Shared source presentation.** Provider citations and tool-harvested sources
+  use the same bounded, sanitized footer chips in 1:1 chat and office lanes.
+  Unsafe URLs and malformed metadata are dropped rather than trusted.
+- **Honest evidence boundaries.** A source URL is not treated as proof that the
+  page supports a claim, and this release does not silently activate hosted
+  search.
 
 ### Custom sidebar sections and cross-group drag
 

@@ -61,7 +61,11 @@ pub async fn pinned_client(raw: &str) -> Result<(reqwest::Client, reqwest::Url),
     }
     let address = addresses[0];
     let client = reqwest::Client::builder()
-        .user_agent("ravenbot/0.2.0 (https://github.com/AetherRavyn/RAVENBOT)")
+        .user_agent(concat!(
+            "ravenbot/",
+            env!("CARGO_PKG_VERSION"),
+            " (https://github.com/AetherRavyn/RAVENBOT)"
+        ))
         .connect_timeout(Duration::from_secs(env_secs(
             "RAVENBOT_TOOL_CONNECT_TIMEOUT_SECS",
             10,
@@ -87,7 +91,11 @@ pub async fn pinned_client(raw: &str) -> Result<(reqwest::Client, reqwest::Url),
 
 pub fn http_client_with_timeouts(connect: Duration, read: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent("ravenbot/0.2.0 (https://github.com/AetherRavyn/RAVENBOT)")
+        .user_agent(concat!(
+            "ravenbot/",
+            env!("CARGO_PKG_VERSION"),
+            " (https://github.com/AetherRavyn/RAVENBOT)"
+        ))
         .connect_timeout(connect)
         .read_timeout(read)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

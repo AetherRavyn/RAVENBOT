@@ -108,7 +108,7 @@ impl Skill for OpenApiSkill {
         // Real OpenAPI call: substitute path params, send query/body.
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
-            .user_agent("RAVENBOT/1.0")
+            .user_agent(concat!("RAVENBOT/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| SkillError::Execution(e.to_string()))?;
 

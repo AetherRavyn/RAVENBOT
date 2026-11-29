@@ -110,7 +110,10 @@ impl Skill for WebSearchSkill {
         let response = self
             .client
             .get(&url)
-            .header("User-Agent", "RAVENBOT/1.0")
+            .header(
+                "User-Agent",
+                concat!("RAVENBOT/", env!("CARGO_PKG_VERSION")),
+            )
             .send()
             .await
             .map_err(|e| SkillError::Network(e.to_string()))?;

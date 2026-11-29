@@ -56,6 +56,9 @@ jobs:
       - name: Install frontend dependencies
         run: bun install
 
+      - name: Verify release version and changelog
+        run: node scripts/check-release-version.mjs
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -84,6 +87,16 @@ jobs:
             patchelf \
             libfuse2 \
             libssl-dev
+
+      - name: Pin AppImage runtime
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          curl -fsSL https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+            -o "$RUNNER_TEMP/runtime-x86_64"
+          echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $RUNNER_TEMP/runtime-x86_64" \
+            | sha256sum -c -
+          echo "APPIMAGETOOL_RUNTIME_FILE=$RUNNER_TEMP/runtime-x86_64" >> "$GITHUB_ENV"
 
       - name: Build installers and attach to release
         uses: tauri-apps/tauri-action@v0

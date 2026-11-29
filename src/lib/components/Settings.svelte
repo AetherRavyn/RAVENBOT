@@ -24,6 +24,7 @@
   import { getThemes, getStoredTheme, applyTheme, subscribeTheme, subscribeThemeCatalogue, type ThemeDefinition } from "$lib/theme";
   import { setLocale, getAvailableLocales, localeState, type Locale } from "$lib/i18n";
   import { t } from "$lib/i18n";
+  import packageJson from "../../../package.json";
   import { openExternal } from "$lib/external";
   import ThemeLogo from "$lib/components/ThemeLogo.svelte";
   import WhatsNew from "$lib/components/WhatsNew.svelte";
@@ -1663,7 +1664,7 @@
           </div>
           <div>
             <h2 class="font-bold text-sm text-[var(--text-primary)]">{t("settings.title")}</h2>
-            <p class="text-[11px] text-[var(--text-muted)] font-mono">RAVENBOT v0.2.0</p>
+            <p class="text-[11px] text-[var(--text-muted)] font-mono">RAVENBOT v{packageJson.version}</p>
           </div>
         </div>
       </div>
@@ -3599,7 +3600,7 @@
               <ThemeLogo theme={currentTheme} size="xl" class="mx-auto mb-4" />
               <h3 class="text-xl font-bold text-[var(--text-primary)]">{currentTheme.brand.brandTitle}{currentTheme.brand.brandAccent}</h3>
               <p class="text-sm text-[var(--text-tertiary)] mt-1">{currentTheme.brand.tagline}</p>
-              <p class="text-xs text-[var(--text-muted)] font-mono mt-2">v0.2.0 · {t("settings.sovereignOs")}</p>
+              <p class="text-xs text-[var(--text-muted)] font-mono mt-2">v{packageJson.version} · {t("settings.sovereignOs")}</p>
               <Button size="sm" variant="outline" class="mt-4 gap-1.5" onclick={() => (showWhatsNew = true)}>
                 <Sparkles class="size-3.5" />
                 {t("whatsNew.title")}

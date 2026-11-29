@@ -232,7 +232,11 @@ impl CatalogService {
     pub fn with_url(cache_path: PathBuf, list_url: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(45))
-            .user_agent("RAVENBOT/1.0 OpenAPI catalog")
+            .user_agent(concat!(
+                "RAVENBOT/",
+                env!("CARGO_PKG_VERSION"),
+                " OpenAPI catalog"
+            ))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

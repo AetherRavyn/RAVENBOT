@@ -5240,7 +5240,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -5296,7 +5296,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5311,7 +5311,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-db"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -5331,7 +5331,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-governance"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "chrono",
@@ -5349,7 +5349,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-ipc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ravenbot-core",
  "serde",
@@ -5359,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5379,7 +5379,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-memory"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5397,7 +5397,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-models"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -5414,7 +5414,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-plugins"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5434,7 +5434,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-remote"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5464,7 +5464,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5495,7 +5495,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "ravenbot-core",
@@ -5509,7 +5509,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-scheduler"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "ravenbot-core",
@@ -5525,7 +5525,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-skills"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5553,7 +5553,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-sync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5572,7 +5572,7 @@ dependencies = [
 
 [[package]]
 name = "ravenbot-vision"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
