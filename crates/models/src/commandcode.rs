@@ -11,7 +11,7 @@ use ravenbot_core::ModelProvider;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
+    citations, streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
     StreamAccumulator, StreamChunk, ToolDefinition, Usage,
 };
 
@@ -200,6 +200,7 @@ impl CommandCodeProvider {
             let mut acc = StreamAccumulator::new();
             let mut completed = false;
             let saw_done = streaming::consume_sse(response, |json| {
+                acc.push_citations(json, "commandcode");
                 if json
                     .get("choices")
                     .and_then(|choices| choices.get(0))
@@ -224,10 +225,10 @@ impl CommandCodeProvider {
                 }
                 if let Some(choice) = json.get("choices").and_then(|c| c.get(0)) {
                     if let Some(delta) = choice.get("delta") {
-                        if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                        if let Some(text) = streaming::openai_content_text(delta.get("content")) {
                             if !text.is_empty() {
-                                acc.push_text(text);
-                                on_delta(StreamChunk::Text(text));
+                                acc.push_text(&text);
+                                on_delta(StreamChunk::Text(&text));
                             }
                         }
                         if let Some(tc) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -249,10 +250,12 @@ impl CommandCodeProvider {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(|error| streaming::preserve_stream_error(error, &acc))?;
             if !completed && !saw_done {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
+                    sources: acc.sources().to_vec(),
                 });
             }
             Ok(acc.finish())
@@ -268,7 +271,7 @@ impl CommandCodeProvider {
             }
             #[derive(Deserialize)]
             struct RespMsg {
-                content: Option<String>,
+                content: Option<serde_json::Value>,
                 tool_calls: Option<Vec<ToolCallResp>>,
             }
             #[derive(Deserialize)]
@@ -287,7 +290,9 @@ impl CommandCodeProvider {
                 completion_tokens: u64,
             }
 
-            let resp: Resp = response.json().await.map_err(ModelError::Http)?;
+            let raw: serde_json::Value = response.json().await.map_err(ModelError::Http)?;
+            let resp: Resp =
+                serde_json::from_value(raw.clone()).map_err(ModelError::Serialization)?;
             let choice = resp
                 .choices
                 .first()
@@ -319,10 +324,11 @@ impl CommandCodeProvider {
                     output_tokens: 0,
                 });
             Ok(ModelResponse {
-                content: choice.message.content.clone(),
+                content: streaming::openai_content_text(choice.message.content.as_ref()),
                 tool_calls,
                 usage,
                 reasoning: None,
+                sources: citations::extract_citations(&raw, "commandcode"),
             })
         }
     }
@@ -454,6 +460,7 @@ impl CommandCodeProvider {
             let mut acc = StreamAccumulator::new();
             let mut completed = false;
             let saw_done = streaming::consume_sse(response, |json| {
+                acc.push_citations(json, "commandcode");
                 if json.get("type").and_then(|v| v.as_str()) == Some("message_stop") {
                     completed = true;
                 }
@@ -535,10 +542,12 @@ impl CommandCodeProvider {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(|error| streaming::preserve_stream_error(error, &acc))?;
             if !completed && !saw_done {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
+                    sources: acc.sources().to_vec(),
                 });
             }
             Ok(acc.finish())
@@ -563,7 +572,9 @@ impl CommandCodeProvider {
                 output_tokens: u64,
             }
 
-            let resp: Resp = response.json().await.map_err(ModelError::Http)?;
+            let raw: serde_json::Value = response.json().await.map_err(ModelError::Http)?;
+            let resp: Resp =
+                serde_json::from_value(raw.clone()).map_err(ModelError::Serialization)?;
             let content_text: String = resp
                 .content
                 .iter()
@@ -595,6 +606,7 @@ impl CommandCodeProvider {
                     output_tokens: resp.usage.output_tokens,
                 },
                 reasoning: None,
+                sources: citations::extract_citations(&raw, "commandcode"),
             })
         }
     }

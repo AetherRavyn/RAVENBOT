@@ -31516,6 +31516,7 @@ mod thread_goal_tests {
                         output_tokens: 4,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 });
             }
             Ok(ModelResponse {
@@ -31529,7 +31530,7 @@ mod thread_goal_tests {
                     output_tokens: 8,
                 },
                 reasoning: None,
-            })
+                sources: Vec::new(),})
         }
 
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {

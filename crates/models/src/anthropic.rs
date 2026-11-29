@@ -5,7 +5,7 @@ use ravenbot_core::ModelProvider;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
+    citations, streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
     StreamAccumulator, StreamChunk, ToolDefinition, Usage,
 };
 
@@ -67,6 +67,10 @@ enum ContentBlock {
         name: String,
         input: serde_json::Value,
     },
+    /// Hosted search, thinking, redacted thinking, and future server blocks are
+    /// valid Anthropic content. Their metadata is parsed separately as citations.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Deserialize)]
@@ -289,6 +293,7 @@ impl AnthropicProvider {
             // answer; they are also kept out of the final content (returned
             // separately as `reasoning`).
             let saw_done = streaming::consume_sse(response, |json| {
+                acc.push_citations(json, "anthropic");
                 if json.get("type").and_then(|v| v.as_str()) == Some("message_stop") {
                     completed = true;
                 }
@@ -377,16 +382,20 @@ impl AnthropicProvider {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(|error| streaming::preserve_stream_error(error, &acc))?;
             if !completed && !saw_done {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
+                    sources: acc.sources().to_vec(),
                 });
             }
             Ok(acc.finish())
         } else {
             // Non-streaming path
-            let chat_response: ChatResponse = response.json().await.map_err(ModelError::Http)?;
+            let raw: serde_json::Value = response.json().await.map_err(ModelError::Http)?;
+            let chat_response: ChatResponse =
+                serde_json::from_value(raw.clone()).map_err(ModelError::Serialization)?;
 
             let mut content_text = String::new();
             let mut tool_calls = Vec::new();
@@ -403,6 +412,7 @@ impl AnthropicProvider {
                             id: id.clone(),
                         });
                     }
+                    ContentBlock::Other => {}
                 }
             }
 
@@ -420,6 +430,7 @@ impl AnthropicProvider {
                 tool_calls,
                 usage,
                 reasoning: None,
+                sources: citations::extract_citations(&raw, "anthropic"),
             })
         }
     }
@@ -485,5 +496,46 @@ impl ModelProviderTrait for AnthropicProvider {
         let response = builder.send().await;
 
         Ok(response.is_ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_search_blocks_do_not_break_response_deserialization() {
+        let raw = serde_json::json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Grounded answer",
+                    "citations": [{
+                        "type": "web_search_result_location",
+                        "url": "https://example.com/docs",
+                        "title": "Docs",
+                        "cited_text": "Relevant passage"
+                    }]
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [{
+                        "type": "web_search_result",
+                        "url": "https://example.com/docs",
+                        "title": "Docs",
+                        "encrypted_content": "opaque"
+                    }]
+                }
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 3},
+            "stop_reason": "end_turn"
+        });
+        let response: ChatResponse = serde_json::from_value(raw.clone()).unwrap();
+        assert!(matches!(response.content[1], ContentBlock::Other));
+        let sources = citations::extract_citations(&raw, "anthropic");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].snippet.as_deref(), Some("Relevant passage"));
+        assert_eq!(sources[0].provider.as_deref(), Some("anthropic"));
     }
 }

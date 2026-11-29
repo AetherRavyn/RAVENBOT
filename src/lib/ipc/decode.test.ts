@@ -81,7 +81,7 @@ describe("decodeMessages", () => {
       content: {
         type: "Text",
         text: "Here is the result.",
-        sources: [{ url: "https://example.com", title: "Example" }],
+        sources: [{ url: "https://example.com/docs", title: "Example", provider: "openai" }],
         reasoning: "checked the docs",
         tools: [
           {
@@ -131,6 +131,28 @@ describe("decodeMessages", () => {
     };
 
     expect(decodeMessages([message])).toEqual([message]);
+  });
+
+  it("drops malformed persisted citations without losing the message", () => {
+    const [message] = decodeMessages([{
+      id: "message-unsafe-sources",
+      thread_id: "thread-1",
+      role: "assistant",
+      content: {
+        type: "Text",
+        text: "Answer",
+        sources: [
+          { url: "javascript:alert(1)", title: "Unsafe" },
+          { url: "https://example.com/safe", title: "Safe" },
+          null,
+        ],
+      },
+    }]);
+    expect(message.content).toEqual({
+      type: "Text",
+      text: "Answer",
+      sources: [{ url: "https://example.com/safe", title: "Safe" }],
+    });
   });
 
   it("normalizes a bare string content into a Text block", () => {

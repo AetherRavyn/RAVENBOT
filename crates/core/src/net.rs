@@ -40,7 +40,25 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => {
             ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_documentation()
         }
-        IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.is_unspecified(),
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            let embedded_v4 = if segments[..5].iter().all(|part| *part == 0)
+                && matches!(segments[5], 0 | 0xffff)
+            {
+                Some(((segments[6] as u32) << 16) | segments[7] as u32)
+            } else {
+                None
+            };
+            let embedded_blocked = embedded_v4
+                .is_some_and(|value| is_blocked_ip(IpAddr::V4(std::net::Ipv4Addr::from(value))));
+            let aws_metadata = segments == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x0254];
+            let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || documentation
+                || aws_metadata
+                || embedded_blocked
+        }
     }
 }
 
@@ -57,6 +75,7 @@ pub fn validate_http_url(raw: &str) -> Result<Url, String> {
         .host_str()
         .filter(|host| !host.trim().is_empty())
         .ok_or_else(|| "The URL has no host.".to_string())?;
+    let host = host.trim_end_matches('.');
     if METADATA_HOSTS
         .iter()
         .any(|blocked| host.eq_ignore_ascii_case(blocked))
@@ -70,7 +89,8 @@ pub fn validate_http_url(raw: &str) -> Result<Url, String> {
     }) {
         if is_blocked_ip(ip) {
             return Err(
-                "Link-local, unspecified, and documentation addresses are blocked.".to_string(),
+                "Link-local, unspecified, documentation, and metadata addresses are blocked."
+                    .to_string(),
             );
         }
     }
@@ -99,7 +119,13 @@ mod tests {
     fn rejects_cloud_metadata_and_link_local_addresses() {
         assert!(validate_http_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_http_url("http://metadata.google.internal/computeMetadata/v1").is_err());
+        assert!(validate_http_url("http://metadata.google.internal./computeMetadata/v1").is_err());
         assert!(validate_http_url("http://[fe80::1]/").is_err());
+        assert!(validate_http_url("http://[fe90::1]/").is_err());
+        assert!(validate_http_url("http://[fd00:ec2::254]/").is_err());
+        assert!(validate_http_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_http_url("http://[::169.254.169.254]/").is_err());
         assert!(validate_http_url("http://0.0.0.0/").is_err());
+        assert!(validate_http_url("http://[fd00::1]/").is_ok());
     }
 }

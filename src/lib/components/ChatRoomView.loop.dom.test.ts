@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -50,7 +51,11 @@ const messages = [
     id: "m2",
     thread_id: "thread-1",
     role: "assistant",
-    content: { type: "Text", text: "The team is on it." },
+    content: {
+      type: "Text",
+      text: "The team is on it.",
+      sources: [{ url: "https://docs.example.com/office", title: "Office docs", provider: "openai" }],
+    },
     // A persisted context estimate is what makes `hydrate()` run from the
     // transcript effect. Without untrack inside the store, the merge reads
     // `byThread` and the effect re-triggers itself forever.
@@ -89,6 +94,9 @@ beforeEach(() => {
       unobserve() {}
       disconnect() {}
     } as unknown as typeof ResizeObserver;
+  }
+  if (!Element.prototype.animate) {
+    Element.prototype.animate = vi.fn(() => ({}) as Animation);
   }
   vi.mocked(invoke).mockImplementation(async (command: string) => {
     switch (command) {
@@ -133,6 +141,35 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("office conversation", () => {
+  it("renders persisted citation chips in the shared transcript", async () => {
+    render(ChatRoomView, { props: { room, bots } });
+    await waitFor(() => expect(document.body.textContent).toContain("docs.example.com"));
+    expect(document.body.textContent).toContain("Sources (1)");
+  });
+
+  it("routes live source snapshots only to an attributed office lane", async () => {
+    render(ChatRoomView, { props: { room, bots } });
+    await waitFor(() => expect(document.body.textContent).toContain("The team is on it."));
+    const registration = vi.mocked(listen).mock.calls.find(([event]) => event === "agent-stream");
+    expect(registration).toBeTruthy();
+    const handle = registration?.[1] as (event: { payload: any }) => void;
+    handle({ payload: { kind: "delta", bot_id: "bot-1", thread_id: "thread-1", content: "Live answer" } });
+    handle({ payload: {
+      kind: "sources",
+      thread_id: "thread-1",
+      sources: [{ url: "https://unattributed.example.com", title: "Ignored" }],
+    } });
+    handle({ payload: {
+      kind: "sources",
+      bot_id: "bot-1",
+      thread_id: "thread-1",
+      sources: [{ url: "https://live.example.com/report", title: "Live report", provider: "openai" }],
+    } });
+    await waitFor(() => expect(document.body.textContent).toContain("live.example.com"));
+    expect(document.body.textContent).not.toContain("unattributed.example.com");
+    expect(document.body.textContent).toContain("Sources (1)");
+  });
+
   it("mounts and opens the office settings without an effect loop", async () => {
     const { getByLabelText } = render(ChatRoomView, { props: { room, bots } });
     await waitFor(() => expect(getByLabelText("Office settings")).toBeTruthy());

@@ -5,7 +5,8 @@ use futures_util::StreamExt;
 use reqwest::Response;
 use serde_json::Value;
 
-use super::{ModelError, ModelResponse, ToolCall, Usage};
+use super::{citations, ModelError, ModelResponse, ToolCall, Usage};
+use ravenbot_core::{push_source_unique, Source};
 
 /// Pull reasoning tokens out of an OpenAI-shaped streaming delta.
 ///
@@ -32,6 +33,32 @@ pub fn openai_reasoning_delta(delta: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// Extract assistant text from the string and typed content-array shapes used
+/// by OpenAI-compatible providers. Unresolved reference chunks are ignored
+/// rather than treated as answer text.
+pub fn openai_content_text(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(chunks) => {
+            let mut text = String::new();
+            for chunk in chunks {
+                let Some(chunk) = chunk.as_object() else {
+                    continue;
+                };
+                let kind = chunk.get("type").and_then(Value::as_str);
+                if !matches!(kind, None | Some("text" | "output_text")) {
+                    continue;
+                }
+                if let Some(part) = chunk.get("text").and_then(Value::as_str) {
+                    text.push_str(part);
+                }
+            }
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
 /// Incrementally assembles a `ModelResponse` from streamed chunks.
 pub struct StreamAccumulator {
     content: String,
@@ -40,6 +67,9 @@ pub struct StreamAccumulator {
     /// OpenAI/OpenRouter style: tool calls accumulated by index
     tools: std::collections::BTreeMap<usize, PartialTool>,
     usage: Option<Usage>,
+    /// Complete native citations seen so far. Partial citation objects are
+    /// handled by the provider extractor and never enter this collection.
+    sources: Vec<Source>,
 }
 
 #[derive(Default)]
@@ -62,6 +92,7 @@ impl StreamAccumulator {
             reasoning: String::new(),
             tools: std::collections::BTreeMap::new(),
             usage: None,
+            sources: Vec::new(),
         }
     }
 
@@ -134,6 +165,17 @@ impl StreamAccumulator {
         &self.content
     }
 
+    /// Merge one provider payload's documented native citation shapes.
+    pub fn push_citations(&mut self, value: &Value, provider: &str) {
+        for source in citations::extract_citations(value, provider) {
+            push_source_unique(&mut self.sources, source);
+        }
+    }
+
+    pub fn sources(&self) -> &[Source] {
+        &self.sources
+    }
+
     /// Assemble the final `ModelResponse`
     pub fn finish(self) -> ModelResponse {
         let tool_calls = self
@@ -171,7 +213,22 @@ impl StreamAccumulator {
             } else {
                 Some(self.reasoning)
             },
+            sources: self.sources,
         }
+    }
+}
+
+/// Preserve accumulated answer text and complete citations when a transport or
+/// decoding failure cuts a stream after user-visible answer text arrived.
+/// Source-only failures remain retryable: no answer text was shown, so retrying
+/// or falling back cannot duplicate an answer on screen.
+pub fn preserve_stream_error(error: ModelError, accumulator: &StreamAccumulator) -> ModelError {
+    if matches!(error, ModelError::IncompleteStream { .. }) || accumulator.content().is_empty() {
+        return error;
+    }
+    ModelError::IncompleteStream {
+        partial: accumulator.content().to_string(),
+        sources: accumulator.sources().to_vec(),
     }
 }
 
@@ -326,10 +383,105 @@ mod tests {
     }
 
     #[test]
+    fn accumulates_native_citations_without_affecting_text_or_tools() {
+        let mut acc = StreamAccumulator::new();
+        acc.push_text("Answer");
+        acc.push_tool_call_delta(Some(0), Some("call-1"), Some("search"), Some("{}"));
+        acc.push_citations(
+            &serde_json::json!({
+                "choices": [{"delta": {"annotations": [{
+                    "type": "url_citation",
+                    "url_citation": {"url": "https://example.com/a#one", "title": "A"}
+                }]}}]
+            }),
+            "openai",
+        );
+        acc.push_citations(
+            &serde_json::json!({
+                "annotations": [{
+                    "type": "url_citation",
+                    "url": "https://example.com/a#two",
+                    "title": "Duplicate"
+                }]
+            }),
+            "openai",
+        );
+        let resp = acc.finish();
+        assert_eq!(resp.content.as_deref(), Some("Answer"));
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.sources.len(), 1);
+        assert_eq!(resp.sources[0].title, "A");
+    }
+
+    #[test]
+    fn stream_failures_preserve_complete_text_and_citations() {
+        let mut acc = StreamAccumulator::new();
+        acc.push_text("Partial answer");
+        acc.push_citations(
+            &serde_json::json!({
+                "annotations": [{
+                    "type": "url_citation",
+                    "url": "https://example.com/partial",
+                    "title": "Partial"
+                }]
+            }),
+            "openai",
+        );
+        let error =
+            preserve_stream_error(ModelError::Provider("connection reset".to_string()), &acc);
+        match error {
+            ModelError::IncompleteStream { partial, sources } => {
+                assert_eq!(partial, "Partial answer");
+                assert_eq!(sources.len(), 1);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let empty = StreamAccumulator::new();
+        assert!(matches!(
+            preserve_stream_error(ModelError::Provider("offline".to_string()), &empty),
+            ModelError::Provider(_)
+        ));
+
+        let mut source_only = StreamAccumulator::new();
+        source_only.push_citations(
+            &serde_json::json!({
+                "annotations": [{
+                    "type": "url_citation",
+                    "url": "https://example.com/source-only",
+                    "title": "Source only"
+                }]
+            }),
+            "openai",
+        );
+        assert!(matches!(
+            preserve_stream_error(
+                ModelError::Provider("transient disconnect".to_string()),
+                &source_only,
+            ),
+            ModelError::Provider(_)
+        ));
+    }
+
+    #[test]
+    fn openai_content_arrays_keep_text_and_ignore_unresolved_references() {
+        let value = serde_json::json!([
+            {"type": "text", "text": "According to "},
+            {"type": "reference", "reference_ids": ["0"], "text": "[0]"},
+            {"type": "text", "text": "the document."}
+        ]);
+        assert_eq!(
+            openai_content_text(Some(&value)).as_deref(),
+            Some("According to the document.")
+        );
+    }
+
+    #[test]
     fn empty_accumulator_yields_no_content() {
         let resp = StreamAccumulator::new().finish();
         assert!(resp.content.is_none());
         assert!(resp.tool_calls.is_empty());
+        assert!(resp.sources.is_empty());
     }
 
     #[test]

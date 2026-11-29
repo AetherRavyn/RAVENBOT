@@ -45,6 +45,7 @@ impl ScriptedProvider {
                 output_tokens: 5,
             },
             reasoning: None,
+            sources: Vec::new(),
         })
     }
 }
@@ -96,6 +97,7 @@ impl ModelProviderTrait for ScriptedProvider {
                 on_delta(StreamChunk::Text(&partial));
                 Err(ModelError::IncompleteStream {
                     partial: partial.to_string(),
+                    sources: Vec::new(),
                 })
             }
         }

@@ -91,9 +91,12 @@ pub enum StreamEvent {
         message_id: Uuid,
         content: String,
     },
-    /// Web sources arrived from a search tool (live citation chips)
+    /// Current bounded citation snapshot for one assistant turn. Provider
+    /// citations and tool-harvested sources share this event and render through
+    /// the same chips in both 1:1 chat and office lanes.
     Sources {
         thread_id: Uuid,
+        bot_id: Uuid,
         sources: Vec<ravenbot_core::Source>,
     },
     /// A tool produced an image (e.g. a screenshot) — render inline live.
@@ -349,13 +352,21 @@ pub enum RuntimeError {
     #[error("Cancelled: {0}")]
     Cancelled(String),
     /// The run was parked on a human card and the user asked to pause it.
-    /// `execute_run` turns this into a resumable Paused run, not a failure.
-    #[error("Paused: {0}")]
-    Paused(String),
+    /// `execute_run` folds the current citation snapshot into the resume
+    /// checkpoint and turns this into a resumable Paused run, not a failure.
+    #[error("Paused: {reason}")]
+    Paused {
+        reason: String,
+        sources: ravenbot_core::SourceAccumulator,
+    },
     /// The provider stream ended without its terminal signal. The partial text
-    /// is preserved and the run is finalized as PartialSuccess.
+    /// and complete citations are preserved and the run is finalized as
+    /// PartialSuccess.
     #[error("model stream ended before completion")]
-    IncompleteStream { partial: String },
+    IncompleteStream {
+        partial: String,
+        sources: Vec<ravenbot_core::Source>,
+    },
 }
 
 /// The main runtime for executing bot runs
@@ -1634,10 +1645,10 @@ impl Runtime {
                         self.provider_governor.record_success(&key);
                         return Ok((resp, offset));
                     }
-                    Err(ravenbot_models::ModelError::IncompleteStream { partial }) => {
+                    Err(ravenbot_models::ModelError::IncompleteStream { partial, sources }) => {
                         // Never retry or fall back after a partial answer was
                         // streamed: that would duplicate text the user saw.
-                        return Err(RuntimeError::IncompleteStream { partial });
+                        return Err(RuntimeError::IncompleteStream { partial, sources });
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -1936,6 +1947,7 @@ impl Runtime {
         model_messages.extend(direct_conversation_history(messages, last_user_message));
 
         let fast_max_tokens = bot.config.max_tokens.unwrap_or(4096).min(256);
+        let mut fast_sources = ravenbot_core::SourceAccumulator::default();
         let (response, _) = {
             let _model_progress = self.progress_lease(run.id, "model", None);
             self.call_model(
@@ -1948,20 +1960,29 @@ impl Runtime {
                 self.delta_emitter(bot.id, run.thread_id),
                 false,
             )
-            .await?
+            .await
+            .map_err(|error| preserve_incomplete_sources(error, &mut fast_sources))?
         };
         if !response.tool_calls.is_empty() {
             // Should not happen without tool definitions, but never silently
             // convert a tool request into plain text.
             return Ok(false);
         }
-        let Some(content) = response.content.filter(|text| !text.trim().is_empty()) else {
+        if response
+            .content
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+        {
             // An empty lightweight reply can be transient. Fall through to the
             // full agent loop instead of failing a message that might succeed
             // with complete context.
             tracing::warn!("Empty lightweight conversational response; using full agent loop");
             return Ok(false);
-        };
+        }
+        self.collect_response_sources(bot.id, run.thread_id, &mut fast_sources, &response);
+        let content = response.content.unwrap_or_default();
 
         let (input_price, output_price) = Self::model_pricing(bot);
         let cost = response.usage.cost(input_price, output_price);
@@ -1990,7 +2011,7 @@ impl Runtime {
         let mut assistant_msg = ravenbot_core::Message::assistant_with_sources(
             run.thread_id,
             final_content,
-            Vec::new(),
+            fast_sources.snapshot(),
         );
         assistant_msg.context_used_tokens = Some(estimate_messages_tokens(&model_messages));
         assistant_msg.context_window_tokens = Some(context_window_for(&bot.config.model_id));
@@ -2317,6 +2338,24 @@ impl Runtime {
                 }),
             }
         })
+    }
+
+    /// Merge native provider citations into the run-wide, provider-first
+    /// accumulator and publish the complete snapshot only when it changed.
+    fn collect_response_sources(
+        &self,
+        bot_id: Uuid,
+        thread_id: Uuid,
+        accumulator: &mut ravenbot_core::SourceAccumulator,
+        response: &ravenbot_models::ModelResponse,
+    ) {
+        if accumulator.extend_provider(response.sources.iter().cloned()) {
+            self.emit(StreamEvent::Sources {
+                thread_id,
+                bot_id,
+                sources: accumulator.snapshot(),
+            });
+        }
     }
 
     /// Get the provider manager
@@ -3406,9 +3445,10 @@ impl Runtime {
             }
             if self.is_pause_requested(run.id) {
                 let _ = ravenbot_db::queries::QuestionQueries::expire(self.db.pool(), req.id).await;
-                return Err(RuntimeError::Paused(
-                    "Run paused while waiting on budget approval".to_string(),
-                ));
+                return Err(RuntimeError::Paused {
+                    reason: "Run paused while waiting on budget approval".to_string(),
+                    sources: ravenbot_core::SourceAccumulator::default(),
+                });
             }
             match ravenbot_db::queries::QuestionQueries::get(self.db.pool(), req.id).await {
                 Ok(Some(current)) if current.status == ravenbot_core::QuestionStatus::Answered => {
@@ -3601,9 +3641,10 @@ impl Runtime {
                     Some("Run paused while waiting on approval"),
                 )
                 .await;
-                return Err(RuntimeError::Paused(
-                    "Run paused while waiting on approval".to_string(),
-                ));
+                return Err(RuntimeError::Paused {
+                    reason: "Run paused while waiting on approval".to_string(),
+                    sources: ravenbot_core::SourceAccumulator::default(),
+                });
             }
             let current = ravenbot_db::queries::ApprovalQueries::get(self.db.pool(), req.id)
                 .await
@@ -6564,7 +6605,11 @@ impl Runtime {
         // for up to ten minutes. A pause request must not have to wait for that
         // timeout, so the wait loops return `Paused` and the run is parked here
         // with the same checkpoint/resume path as a tool-round pause.
-        if let Err(RuntimeError::Paused(reason)) = &result {
+        if let Err(RuntimeError::Paused { reason, sources }) = &result {
+            // Human-card waits return before the normal tool-round checkpoint.
+            // Merge their citation snapshot without discarding the in-flight
+            // model/tool messages already stored there.
+            preserve_paused_checkpoint(run, sources);
             if let Err(error) = self.park_run_paused(run).await {
                 tracing::warn!(run_id = %run.id, %error, "could not persist a paused run");
             }
@@ -6586,13 +6631,30 @@ impl Runtime {
                     RuntimeError::Cancelled(reason) => ravenbot_core::RunOutcome::Cancelled {
                         reason: Some(reason.clone()),
                     },
-                    RuntimeError::IncompleteStream { partial } if !partial.trim().is_empty() => {
+                    RuntimeError::IncompleteStream { partial, sources }
+                        if !partial.trim().is_empty() || !sources.is_empty() =>
+                    {
                         recovered_incomplete = true;
-                        let note = format!(
-                            "{}\n\n---\n_The model stream ended before completion. This answer may be incomplete._",
-                            partial.trim_end()
+                        if !sources.is_empty() {
+                            self.emit(StreamEvent::Sources {
+                                thread_id: run.thread_id,
+                                bot_id: run.bot_id,
+                                sources: sources.clone(),
+                            });
+                        }
+                        let note = if partial.trim().is_empty() {
+                            "No answer text was received.\n\n---\n_The model stream ended before completion. Any complete citations are shown below._".to_string()
+                        } else {
+                            format!(
+                                "{}\n\n---\n_The model stream ended before completion. This answer may be incomplete._",
+                                partial.trim_end()
+                            )
+                        };
+                        let saved = ravenbot_core::Message::assistant_with_sources(
+                            run.thread_id,
+                            note,
+                            sources.clone(),
                         );
-                        let saved = ravenbot_core::Message::assistant(run.thread_id, note);
                         if let Err(persist) =
                             ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &saved)
                                 .await
@@ -6711,13 +6773,30 @@ impl Runtime {
             .await?
             .ok_or_else(|| RuntimeError::TaskFailed("Bot not found".to_string()))?;
         let (input_price, output_price) = Self::model_pricing(&bot);
+        // Citations are restored before any pause-capable budget or approval
+        // wait so every paused exit can attach the complete evidence snapshot.
+        let mut run_sources = ravenbot_core::SourceAccumulator::default();
+        if run.state == ravenbot_core::RunState::Paused {
+            if let Some(sources) = run
+                .checkpoint
+                .as_ref()
+                .and_then(|cp| cp.state_data.get("sources"))
+                .cloned()
+                .and_then(|value| {
+                    serde_json::from_value::<ravenbot_core::SourceAccumulator>(value).ok()
+                })
+            {
+                run_sources = sources;
+            }
+        }
 
         // Enforce the bot's budget BEFORE spending (safety-critical), and
         // again before every later model round: one long tool loop must not be
         // able to spend far past a hard limit before the run ends.
         let mut budget_override = false;
         self.ensure_model_budget(run, &bot, &mut budget_override)
-            .await?;
+            .await
+            .map_err(|error| preserve_paused_sources(error, &run_sources))?;
 
         // Resolve the project folders this run works in (all file/shell work
         // is confined to them; a default folder is auto-created when unset).
@@ -7746,9 +7825,17 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
 
         // Resume: if this run was paused mid-loop, restore the exact in-flight
         // message state from its checkpoint (tool results live only there, not
-        // in the transcript) and continue from where it stopped.
+        // in the transcript) and continue from where it stopped. The citation
+        // accumulator was restored earlier, before any pause-capable wait.
         let mut resumed_rounds = 0u32;
         if run.state == ravenbot_core::RunState::Paused {
+            if !run_sources.is_empty() {
+                self.emit(StreamEvent::Sources {
+                    thread_id: run.thread_id,
+                    bot_id: bot.id,
+                    sources: run_sources.snapshot(),
+                });
+            }
             let restored = run
                 .checkpoint
                 .as_ref()
@@ -7901,8 +7988,10 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 on_delta.clone(),
                 is_think,
             )
-            .await?
+            .await
+            .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
         };
+        self.collect_response_sources(bot.id, run.thread_id, &mut run_sources, &response);
         self.touch_run_progress(run.id, "thinking", None).await;
         push_trace_span(
             &mut run_spans,
@@ -7951,13 +8040,10 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             )
             .await;
 
-        // Handle tool calls
-        let mut run_sources: Vec<ravenbot_core::Source> = Vec::new();
-        // Images produced by tools (screenshots) are folded into the final
-        // assistant message so they persist in the transcript.
+        // Handle tool calls. Images produced by tools (screenshots) are folded
+        // into the final assistant message so they persist in the transcript.
         let mut run_images: Vec<ravenbot_core::Attachment> = Vec::new();
         let mut emitted_images = 0usize;
-        let mut seen_source_urls: HashSet<String> = HashSet::new();
         let total_tool_rounds = self.max_tool_rounds(&bot);
         let mut max_tool_rounds = total_tool_rounds.saturating_sub(resumed_rounds);
         while !response.tool_calls.is_empty() && max_tool_rounds > 0 {
@@ -7978,7 +8064,11 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             // of the previous round; `resume_run` re-enters from that state.
             if self.is_pause_requested(run.id) {
                 if run.checkpoint.is_none() {
-                    run.checkpoint(checkpoint_state(&model_messages, resumed_rounds));
+                    run.checkpoint(checkpoint_state(
+                        &model_messages,
+                        resumed_rounds,
+                        &run_sources,
+                    ));
                 }
                 self.park_run_paused(run).await?;
                 return Ok(());
@@ -8039,8 +8129,15 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                             on_delta.clone(),
                             is_think,
                         )
-                        .await?
+                        .await
+                        .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
                     };
+                    self.collect_response_sources(
+                        bot.id,
+                        run.thread_id,
+                        &mut run_sources,
+                        &next_response,
+                    );
                     self.touch_run_progress(run.id, "thinking", None).await;
                     active_provider = idx;
                     response = next_response;
@@ -8127,8 +8224,15 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                                 on_delta.clone(),
                                 is_think,
                             )
-                            .await?
+                            .await
+                            .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
                         };
+                        self.collect_response_sources(
+                            bot.id,
+                            run.thread_id,
+                            &mut run_sources,
+                            &final_response,
+                        );
                         self.touch_run_progress(run.id, "thinking", None).await;
                         response = final_response;
                         break;
@@ -8277,6 +8381,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                             tool_risk,
                         )
                         .await
+                        .map_err(|error| preserve_paused_sources(error, &run_sources))
                     {
                         Ok(allowed) => decisions.push(allowed),
                         Err(e) => return Err(e),
@@ -8477,18 +8582,15 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 )
                 .await;
 
-                let mut extracted_sources = Vec::new();
-                extract_sources(&result_json, &mut extracted_sources);
-                for source in extracted_sources {
-                    if run_sources.len() >= 10 {
-                        break;
-                    }
-                    if seen_source_urls.insert(source.url.clone()) {
+                if !failed {
+                    let mut extracted_sources = Vec::new();
+                    extract_sources(&result_json, &mut extracted_sources);
+                    if run_sources.extend_tool(extracted_sources) {
                         self.emit(StreamEvent::Sources {
                             thread_id: run.thread_id,
-                            sources: vec![source.clone()],
+                            bot_id: bot.id,
+                            sources: run_sources.snapshot(),
                         });
-                        run_sources.push(source);
                     }
                 }
 
@@ -8540,6 +8642,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             run.checkpoint(checkpoint_state(
                 &model_messages,
                 resumed_rounds + rounds_used,
+                &run_sources,
             ));
             let _ = ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await;
             self.touch_run_progress(run.id, "checkpoint", None).await;
@@ -8625,7 +8728,8 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 );
             }
             self.ensure_model_budget(run, &bot, &mut budget_override)
-                .await?;
+                .await
+                .map_err(|error| preserve_paused_sources(error, &run_sources))?;
             let round_started = turn_started.elapsed().as_millis() as u64;
             let (next_response, idx) = {
                 let _model_progress = self.progress_lease(run.id, "model", None);
@@ -8639,8 +8743,10 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                     on_delta.clone(),
                     is_think,
                 )
-                .await?
+                .await
+                .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
             };
+            self.collect_response_sources(bot.id, run.thread_id, &mut run_sources, &next_response);
             self.touch_run_progress(run.id, "thinking", None).await;
             push_trace_span(
                 &mut run_spans,
@@ -8710,7 +8816,8 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             ));
             model_ids.push(None);
             self.ensure_model_budget(run, &bot, &mut budget_override)
-                .await?;
+                .await
+                .map_err(|error| preserve_paused_sources(error, &run_sources))?;
             let final_started = turn_started.elapsed().as_millis() as u64;
             let final_call = {
                 let _model_progress = self.progress_lease(run.id, "model", None);
@@ -8725,6 +8832,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                     is_think,
                 )
                 .await
+                .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))
             };
             match final_call {
                 Ok((next_response, next_provider)) => {
@@ -8736,6 +8844,12 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         turn_started.elapsed().as_millis() as u64 - final_started,
                         false,
                         None,
+                    );
+                    self.collect_response_sources(
+                        bot.id,
+                        run.thread_id,
+                        &mut run_sources,
+                        &next_response,
                     );
                     response = next_response;
                     active_provider = next_provider;
@@ -8765,6 +8879,9 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         .await;
                 }
                 Err(error) => {
+                    if matches!(error, RuntimeError::IncompleteStream { .. }) {
+                        return Err(error);
+                    }
                     push_trace_span(
                         &mut run_spans,
                         "model",
@@ -8837,7 +8954,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 run.thread_id,
                 clean_text,
                 reasoning.unwrap_or_default(),
-                run_sources,
+                run_sources.snapshot(),
             );
             if has_images {
                 assistant_msg.attachments = run_images;
@@ -8952,6 +9069,49 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
     }
 }
 
+/// Merge a human-card pause's citations without discarding the in-flight
+/// model/tool messages already stored in the resume checkpoint.
+fn preserve_paused_checkpoint(run: &mut Run, sources: &ravenbot_core::SourceAccumulator) {
+    if let Some(checkpoint) = run.checkpoint.as_mut() {
+        checkpoint.state_data["sources"] = serde_json::json!(sources);
+    } else {
+        run.checkpoint(serde_json::json!({ "sources": sources }));
+    }
+}
+
+/// Attach the current evidence snapshot to a pause raised by a human-card
+/// wait. The wrapper merges it into the existing resume checkpoint.
+fn preserve_paused_sources(
+    error: RuntimeError,
+    sources: &ravenbot_core::SourceAccumulator,
+) -> RuntimeError {
+    match error {
+        RuntimeError::Paused { reason, .. } => RuntimeError::Paused {
+            reason,
+            sources: sources.clone(),
+        },
+        other => other,
+    }
+}
+
+/// Fold citations from an interrupted model response into evidence collected
+/// before that response, so the wrapper can persist one complete snapshot.
+fn preserve_incomplete_sources(
+    error: RuntimeError,
+    accumulator: &mut ravenbot_core::SourceAccumulator,
+) -> RuntimeError {
+    match error {
+        RuntimeError::IncompleteStream { partial, sources } => {
+            accumulator.extend_provider(sources);
+            RuntimeError::IncompleteStream {
+                partial,
+                sources: accumulator.snapshot(),
+            }
+        }
+        other => other,
+    }
+}
+
 /// Harvest web sources from a tool result JSON.
 /// Recognizes both `results: [{url, title, snippet}]` arrays (search skills)
 /// and direct `{url, title}` objects (browser_navigate, youtube, http tools).
@@ -8961,21 +9121,22 @@ fn extract_sources(value: &serde_json::Value, out: &mut Vec<ravenbot_core::Sourc
     // payload, so accept both shapes.
     let value = tool_payload(value);
     let harvest = |obj: &serde_json::Value, out: &mut Vec<ravenbot_core::Source>| {
-        let url = obj.get("url").and_then(|v| v.as_str());
-        let url = match url {
-            Some(u) if u.starts_with("http") => u,
-            _ => return,
+        let Some(url) = ["url", "uri"].iter().find_map(|key| {
+            obj.get(*key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        }) else {
+            return;
         };
-        let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or(url);
-        let snippet = obj
-            .get("snippet")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        out.push(ravenbot_core::Source {
-            url: url.to_string(),
-            title: title.to_string(),
-            snippet,
+        let title = obj.get("title").and_then(serde_json::Value::as_str);
+        let snippet = ["snippet", "content"].iter().find_map(|key| {
+            obj.get(*key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
         });
+        if let Some(source) = ravenbot_core::Source::sanitized(url, title, snippet) {
+            ravenbot_core::push_source_unique(out, source);
+        }
     };
 
     if let Some(results) = value.get("results").and_then(|v| v.as_array()) {
@@ -9223,10 +9384,15 @@ fn restore_checkpoint_images_from(value: &mut serde_json::Value, dir: &std::path
     }
 }
 
-fn checkpoint_state(model_messages: &[Message], rounds: u32) -> serde_json::Value {
+fn checkpoint_state(
+    model_messages: &[Message],
+    rounds: u32,
+    sources: &ravenbot_core::SourceAccumulator,
+) -> serde_json::Value {
     let mut value = serde_json::json!({
         "model_messages": model_messages,
         "rounds": rounds,
+        "sources": sources,
     });
     externalize_checkpoint_images(&mut value);
     value
@@ -10337,10 +10503,115 @@ mod source_tests {
 
     #[test]
     fn ignores_non_http_urls() {
-        let value = json!({ "url": "file:///etc/passwd", "title": "Local" });
+        for url in [
+            "file:///etc/passwd",
+            "httpwhatever:payload",
+            "https://user:pass@example.com/",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let value = json!({ "url": url, "title": "Untrusted" });
+            let mut out = Vec::new();
+            extract_sources(&value, &mut out);
+            assert!(out.is_empty(), "{url}");
+        }
+    }
+
+    #[test]
+    fn tool_sources_accept_content_snippets_and_dedupe_fragments() {
+        let value = json!({
+            "results": [
+                { "url": "HTTPS://EXAMPLE.COM:443/a/../doc#one", "snippet": "", "content": "Excerpt" },
+                { "url": "https://example.com/doc#two", "title": "Duplicate" }
+            ]
+        });
         let mut out = Vec::new();
         extract_sources(&value, &mut out);
-        assert!(out.is_empty());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].url, "https://example.com/doc#one");
+        assert_eq!(out[0].snippet.as_deref(), Some("Excerpt"));
+    }
+
+    #[test]
+    fn citation_checkpoint_round_trips_provider_and_tool_priority() {
+        let mut sources = ravenbot_core::SourceAccumulator::default();
+        sources.push_tool(
+            ravenbot_core::Source::sanitized("https://example.com/tool", Some("Tool"), None)
+                .unwrap(),
+        );
+        sources.push_provider(
+            ravenbot_core::Source::sanitized_with_provider(
+                "https://example.com/provider",
+                Some("Provider"),
+                None,
+                Some("openai"),
+            )
+            .unwrap(),
+        );
+        let checkpoint = checkpoint_state(&[], 2, &sources);
+        let restored: ravenbot_core::SourceAccumulator =
+            serde_json::from_value(checkpoint["sources"].clone()).unwrap();
+        assert_eq!(restored.snapshot(), sources.snapshot());
+        assert_eq!(restored.snapshot()[0].provider.as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn human_card_pause_merges_sources_into_the_existing_checkpoint() {
+        let mut run = ravenbot_core::Run::new(Uuid::new_v4(), Uuid::new_v4());
+        run.checkpoint(serde_json::json!({
+            "model_messages": [{"role": "user", "content": "keep me"}],
+            "rounds": 2,
+            "sources": []
+        }));
+        let mut sources = ravenbot_core::SourceAccumulator::default();
+        sources.push_provider(
+            ravenbot_core::Source::sanitized_with_provider(
+                "https://example.com/paused",
+                Some("Paused source"),
+                None,
+                Some("openai"),
+            )
+            .unwrap(),
+        );
+        preserve_paused_checkpoint(&mut run, &sources);
+        let checkpoint = run.checkpoint.unwrap();
+        assert_eq!(checkpoint.state_data["rounds"], 2);
+        assert!(checkpoint.state_data["model_messages"].is_array());
+        let restored: ravenbot_core::SourceAccumulator =
+            serde_json::from_value(checkpoint.state_data["sources"].clone()).unwrap();
+        assert_eq!(restored.snapshot(), sources.snapshot());
+    }
+
+    #[test]
+    fn incomplete_stream_keeps_evidence_from_earlier_rounds() {
+        let mut sources = ravenbot_core::SourceAccumulator::default();
+        sources.push_tool(
+            ravenbot_core::Source::sanitized("https://example.com/tool", Some("Tool"), None)
+                .unwrap(),
+        );
+        let error = preserve_incomplete_sources(
+            RuntimeError::IncompleteStream {
+                partial: "partial".to_string(),
+                sources: vec![ravenbot_core::Source::sanitized_with_provider(
+                    "https://example.com/native",
+                    Some("Native"),
+                    None,
+                    Some("openai"),
+                )
+                .unwrap()],
+            },
+            &mut sources,
+        );
+        let RuntimeError::IncompleteStream {
+            partial,
+            sources: merged,
+        } = error
+        else {
+            panic!("expected incomplete stream");
+        };
+        assert_eq!(partial, "partial");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].provider.as_deref(), Some("openai"));
+        assert_eq!(merged[1].url, "https://example.com/tool");
     }
 
     #[test]
@@ -10684,6 +10955,7 @@ mod integration_tests {
                     output_tokens: 8,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -12293,6 +12565,7 @@ mod e2e_tests {
                         output_tokens: 8,
                     },
                     reasoning: Some("The user wants me to remember rust facts.".to_string()),
+                    sources: Vec::new(),
                 })
             } else {
                 on_delta(StreamChunk::Reasoning("Checked the saved memory."));
@@ -12306,6 +12579,7 @@ mod e2e_tests {
                         output_tokens: 10,
                     },
                     reasoning: Some("Checked the saved memory.".to_string()),
+                    sources: Vec::new(),
                 })
             }
         }
@@ -12336,6 +12610,7 @@ mod e2e_tests {
                 output_tokens: 10,
             },
             reasoning: None,
+            sources: Vec::new(),
         }
     }
 
@@ -12417,6 +12692,7 @@ mod e2e_tests {
                     output_tokens: 10,
                 },
                 reasoning: Some(self.text.to_string()),
+                sources: Vec::new(),
             }
         }
     }
@@ -12522,6 +12798,7 @@ mod e2e_tests {
                     output_tokens: 5,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -13102,6 +13379,7 @@ mod honesty_tests {
                         output_tokens: 5,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             } else {
                 let text = if round == 1 {
@@ -13118,6 +13396,7 @@ mod honesty_tests {
                         output_tokens: 6,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             }
         }
@@ -13313,6 +13592,7 @@ mod budget_tracking_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -13734,6 +14014,7 @@ mod parity_tests {
                         output_tokens: 1,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 });
             if let Some(text) = &resp.content {
                 if !text.is_empty() {
@@ -13766,6 +14047,82 @@ mod parity_tests {
             .unwrap();
         let run = ravenbot_core::Run::new(bot.id, thread.id);
         (thread, run)
+    }
+
+    #[tokio::test]
+    async fn native_sources_are_emitted_with_bot_attribution_and_persisted() {
+        let db = temp_db().await;
+        let runtime = Arc::new(Runtime::new(db.clone()));
+        let bot = Bot::new("Grounded", "native citation test");
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .unwrap();
+        let (thread, mut run) = seed_run(&db, &bot).await;
+        let sources = vec![
+            ravenbot_core::Source::sanitized_with_provider(
+                "https://example.com/docs",
+                Some("Documentation"),
+                Some("Supporting passage"),
+                Some("openrouter"),
+            )
+            .unwrap(),
+            ravenbot_core::Source::sanitized_with_provider(
+                "https://example.org/research",
+                Some("Research"),
+                None,
+                Some("openrouter"),
+            )
+            .unwrap(),
+        ];
+        runtime
+            .set_provider_override(Some(Arc::new(ScriptProvider::new(vec![ModelResponse {
+                content: Some("Grounded answer.".to_string()),
+                tool_calls: vec![],
+                usage: Usage {
+                    input_tokens: 5,
+                    output_tokens: 3,
+                },
+                reasoning: None,
+                sources: sources.clone(),
+            }])) as Arc<dyn ModelProviderTrait>))
+            .await;
+        let events = Arc::new(std::sync::Mutex::new(Vec::<StreamEvent>::new()));
+        let captured = events.clone();
+        runtime.set_stream_emitter(Some(Arc::new(move |event| {
+            captured.lock().unwrap().push(event);
+        })));
+
+        runtime.execute_run(&mut run).await.expect("grounded run");
+        let source_event = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Sources {
+                    bot_id,
+                    thread_id,
+                    sources,
+                } => Some((*bot_id, *thread_id, sources.clone())),
+                _ => None,
+            })
+            .expect("live source snapshot");
+        assert_eq!(source_event.0, bot.id);
+        assert_eq!(source_event.1, thread.id);
+        assert_eq!(source_event.2, sources);
+
+        let messages = ravenbot_db::queries::MessageQueries::list_by_thread(db.pool(), thread.id)
+            .await
+            .unwrap();
+        let persisted = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ravenbot_core::MessageRole::Assistant)
+            .and_then(|message| match &message.content {
+                ravenbot_core::MessageContent::Text { sources, .. } => Some(sources.clone()),
+                _ => None,
+            })
+            .expect("persisted assistant sources");
+        assert_eq!(persisted, sources);
     }
 
     #[tokio::test]
@@ -13806,6 +14163,7 @@ mod parity_tests {
                     output_tokens: 3,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("Wrote the isolated note.".to_string()),
@@ -13815,6 +14173,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ];
         runtime
@@ -13887,6 +14246,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("Understood.".to_string()),
@@ -13896,6 +14256,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -13983,6 +14344,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("Deploying.".to_string()),
@@ -13992,6 +14354,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -14116,6 +14479,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("Key stored.".to_string()),
@@ -14125,6 +14489,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -14578,6 +14943,7 @@ mod parity_tests {
                 output_tokens: 2,
             },
             reasoning: None,
+            sources: Vec::new(),
         })
         .take(6)
         .collect::<Vec<_>>();
@@ -14889,6 +15255,7 @@ mod parity_tests {
                     output_tokens: 3,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("Saved both.".to_string()),
@@ -14898,6 +15265,7 @@ mod parity_tests {
                     output_tokens: 2,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -14980,6 +15348,7 @@ mod parity_tests {
                         output_tokens: 1,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             }
             async fn complete_stream(
@@ -14999,6 +15368,7 @@ mod parity_tests {
                         output_tokens: 1,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             }
             async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -15113,6 +15483,7 @@ mod parity_tests {
                         output_tokens: 1,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             }
             async fn complete_stream(
@@ -15132,6 +15503,7 @@ mod parity_tests {
                         output_tokens: 1,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             }
             async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -15502,6 +15874,7 @@ mod parity_tests {
                             output_tokens: 1,
                         },
                         reasoning: None,
+                        sources: Vec::new(),
                     })
                 } else {
                     Ok(ModelResponse {
@@ -15512,6 +15885,7 @@ mod parity_tests {
                             output_tokens: 2,
                         },
                         reasoning: None,
+                        sources: Vec::new(),
                     })
                 }
             }
@@ -15602,6 +15976,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("done".to_string()),
@@ -15611,6 +15986,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ]));
         runtime
@@ -15706,6 +16082,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("saved".to_string()),
@@ -15715,6 +16092,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ]));
         runtime
@@ -15822,6 +16200,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("I stopped at the review gate.".to_string()),
@@ -15831,6 +16210,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ]));
         runtime
@@ -15900,6 +16280,7 @@ mod parity_tests {
                 output_tokens: 1,
             },
             reasoning: None,
+            sources: Vec::new(),
         }]));
         runtime
             .set_provider_override(Some(provider as Arc<dyn ModelProviderTrait>))
@@ -15974,6 +16355,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("done".to_string()),
@@ -15983,6 +16365,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ]));
         runtime
@@ -16060,6 +16443,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             }])) as Arc<dyn ModelProviderTrait>))
             .await;
 
@@ -16124,6 +16508,7 @@ mod parity_tests {
                 output_tokens: 4,
             },
             reasoning: None,
+            sources: Vec::new(),
         }]));
         runtime
             .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
@@ -16180,6 +16565,7 @@ mod parity_tests {
                     output_tokens: 0,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
             ModelResponse {
                 content: Some("Recovered.".to_string()),
@@ -16189,6 +16575,7 @@ mod parity_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             },
         ]));
         runtime
@@ -16234,6 +16621,7 @@ mod parity_tests {
                 output_tokens: 1,
             },
             reasoning: None,
+            sources: Vec::new(),
         }];
         runtime
             .set_provider_override(Some(
@@ -16309,6 +16697,7 @@ mod parity_tests {
                             output_tokens: 1,
                         },
                         reasoning: None,
+                        sources: Vec::new(),
                     })
                 } else {
                     Ok(ModelResponse {
@@ -16319,6 +16708,7 @@ mod parity_tests {
                             output_tokens: 2,
                         },
                         reasoning: None,
+                        sources: Vec::new(),
                     })
                 }
             }
@@ -16451,6 +16841,7 @@ mod office_tests {
                     output_tokens: 1,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -16773,6 +17164,7 @@ mod final_answer_tests {
                         output_tokens: 5,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             } else {
                 let round = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -16788,6 +17180,7 @@ mod final_answer_tests {
                         output_tokens: 5,
                     },
                     reasoning: None,
+                    sources: Vec::new(),
                 })
             }
         }
@@ -17156,7 +17549,10 @@ mod incomplete_stream_tests {
         DeltaCallback, Message as ModelMessage, ModelError, ModelProviderTrait, ModelResponse,
         ToolDefinition,
     };
-    struct TruncatedProvider;
+    struct TruncatedProvider {
+        partial: &'static str,
+        sources: Vec<ravenbot_core::Source>,
+    }
 
     #[async_trait::async_trait]
     impl ModelProviderTrait for TruncatedProvider {
@@ -17184,9 +17580,12 @@ mod incomplete_stream_tests {
             on_delta: DeltaCallback,
             _reasoning: bool,
         ) -> Result<ModelResponse, ModelError> {
-            on_delta(ravenbot_models::StreamChunk::Text("half an answer"));
+            if !self.partial.is_empty() {
+                on_delta(ravenbot_models::StreamChunk::Text(self.partial));
+            }
             Err(ModelError::IncompleteStream {
-                partial: "half an answer".to_string(),
+                partial: self.partial.to_string(),
+                sources: self.sources.clone(),
             })
         }
         async fn health_check(&self) -> Result<bool, ModelError> {
@@ -17215,9 +17614,15 @@ mod incomplete_stream_tests {
             .unwrap();
         let runtime = Arc::new(runtime);
         runtime
-            .set_provider_override(Some(
-                Arc::new(TruncatedProvider) as Arc<dyn ModelProviderTrait>
-            ))
+            .set_provider_override(Some(Arc::new(TruncatedProvider {
+                partial: "half an answer",
+                sources: vec![ravenbot_core::Source::sanitized(
+                    "https://example.com/partial",
+                    Some("Partial source"),
+                    None,
+                )
+                .unwrap()],
+            }) as Arc<dyn ModelProviderTrait>))
             .await;
 
         let mut run = ravenbot_core::Run::new(bot.id, thread.id);
@@ -17237,12 +17642,80 @@ mod incomplete_stream_tests {
             .rev()
             .find(|message| message.role == ravenbot_core::MessageRole::Assistant)
             .and_then(|message| match &message.content {
-                ravenbot_core::MessageContent::Text { text, .. } => Some(text.clone()),
+                ravenbot_core::MessageContent::Text { text, sources, .. } => {
+                    Some((text.clone(), sources.clone()))
+                }
                 _ => None,
             })
             .expect("partial assistant message");
-        assert!(last.contains("half an answer"));
-        assert!(last.contains("ended before completion"));
+        assert!(last.0.contains("half an answer"));
+        assert!(last.0.contains("ended before completion"));
+        assert_eq!(last.1.len(), 1);
+        assert_eq!(last.1[0].url, "https://example.com/partial");
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn a_citation_only_incomplete_stream_is_persisted_with_an_honest_note() {
+        redirect_data_root_to_temp();
+        let db_path =
+            std::env::temp_dir().join(format!("ravenbot-citation-only-{}.db", Uuid::new_v4()));
+        let db = ravenbot_db::Database::new(&db_path).await.expect("temp db");
+        let runtime = Arc::new(Runtime::new(db.clone()));
+        let bot = Bot::new("Citation only", "stream test");
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .unwrap();
+        let thread = Thread::new(bot.id, "citation-only thread");
+        ravenbot_db::queries::ThreadQueries::create(db.pool(), &thread)
+            .await
+            .unwrap();
+        ravenbot_db::queries::MessageQueries::insert(
+            db.pool(),
+            &ravenbot_core::Message::user(thread.id, "research this"),
+        )
+        .await
+        .unwrap();
+        runtime
+            .set_provider_override(Some(Arc::new(TruncatedProvider {
+                partial: "",
+                sources: vec![ravenbot_core::Source::sanitized_with_provider(
+                    "https://example.com/citation-only",
+                    Some("Complete citation"),
+                    None,
+                    Some("openai"),
+                )
+                .unwrap()],
+            }) as Arc<dyn ModelProviderTrait>))
+            .await;
+
+        let mut run = ravenbot_core::Run::new(bot.id, thread.id);
+        runtime
+            .execute_run(&mut run)
+            .await
+            .expect("a citation-only recovered stream returns Ok");
+        assert!(matches!(
+            run.outcome,
+            Some(ravenbot_core::RunOutcome::PartialSuccess { .. })
+        ));
+        let messages = ravenbot_db::queries::MessageQueries::list_by_thread(db.pool(), thread.id)
+            .await
+            .unwrap();
+        let saved = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ravenbot_core::MessageRole::Assistant)
+            .and_then(|message| match &message.content {
+                ravenbot_core::MessageContent::Text { text, sources, .. } => {
+                    Some((text.clone(), sources.clone()))
+                }
+                _ => None,
+            })
+            .expect("citation-only assistant message");
+        assert!(saved.0.contains("No answer text was received"));
+        assert_eq!(saved.1.len(), 1);
+        assert_eq!(saved.1[0].url, "https://example.com/citation-only");
         drop(db);
         let _ = std::fs::remove_file(db_path);
     }

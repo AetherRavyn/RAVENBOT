@@ -154,6 +154,21 @@ describe("estimateMessageHeight", () => {
     ).toBe(estimateMessageHeight({ content: { text: "hello" } }) + 24);
   });
 
+  it("reserves space for citation chips", () => {
+    const plain = estimateMessageHeight({ content: { type: "Text", text: "hello" } });
+    const grounded = estimateMessageHeight({
+      content: {
+        type: "Text",
+        text: "hello",
+        sources: [
+          { url: "https://example.com/a", title: "A" },
+          { url: "https://example.com/b", title: "B" },
+        ],
+      },
+    });
+    expect(grounded).toBeGreaterThan(plain);
+  });
+
   it("never returns a negative or tiny row", () => {
     expect(estimateMessageHeight(null)).toBeGreaterThanOrEqual(64);
     expect(estimateMessageHeight({ content: { text: "" } })).toBeGreaterThanOrEqual(64);

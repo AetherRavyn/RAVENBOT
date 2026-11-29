@@ -1390,6 +1390,7 @@ mod tests {
                     output_tokens: 3,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -1445,6 +1446,7 @@ mod tests {
                     output_tokens: 5,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             })
         }
 
@@ -1581,6 +1583,7 @@ mod tests {
                     output_tokens: 3,
                 },
                 reasoning: None,
+                sources: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -1619,7 +1622,7 @@ mod tests {
                     output_tokens: 8,
                 },
                 reasoning: None,
-            })
+                sources: Vec::new(),})
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
             Ok(true)

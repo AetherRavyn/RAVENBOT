@@ -5,7 +5,7 @@ use ravenbot_core::ModelProvider;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
+    citations, streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
     StreamAccumulator, StreamChunk, ToolCall, ToolDefinition, Usage,
 };
 
@@ -255,6 +255,7 @@ impl OllamaProvider {
             let mut completed = false;
             let mut tool_index = 0usize;
             let saw_done = streaming::consume_sse(response, |json| {
+                acc.push_citations(json, "ollama");
                 if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
                     completed = true;
                 }
@@ -317,16 +318,20 @@ impl OllamaProvider {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(|error| streaming::preserve_stream_error(error, &acc))?;
             if !completed && !saw_done {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
+                    sources: acc.sources().to_vec(),
                 });
             }
             Ok(acc.finish())
         } else {
             // Non-streaming path
-            let chat_response: ChatResponse = response.json().await.map_err(ModelError::Http)?;
+            let raw: serde_json::Value = response.json().await.map_err(ModelError::Http)?;
+            let chat_response: ChatResponse =
+                serde_json::from_value(raw.clone()).map_err(ModelError::Serialization)?;
 
             let content = chat_response
                 .message
@@ -366,6 +371,7 @@ impl OllamaProvider {
                     output_tokens: chat_response.eval_count,
                 },
                 reasoning: None,
+                sources: citations::extract_citations(&raw, "ollama"),
             })
         }
     }

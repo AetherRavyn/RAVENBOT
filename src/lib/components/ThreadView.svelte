@@ -69,6 +69,7 @@
     type MentionToken,
   } from "$lib/chat/mentions";
   import SourceChips from "$lib/components/chat/SourceChips.svelte";
+  import { normalizeSources, type WebSource } from "$lib/sources";
   import ThreadHITL from "$lib/components/chat/ThreadHITL.svelte";
   import ThreadComposer from "$lib/components/chat/ThreadComposer.svelte";
   import ThreadHeader from "$lib/components/chat/ThreadHeader.svelte";
@@ -912,7 +913,7 @@
     [...actionMarkers].reverse().find((marker) => marker.name === "image_gen" && !marker.done) ??
       null,
   );
-  let streamingSources = $state<any[]>([]);
+  let streamingSources = $state<WebSource[]>([]);
   // Live images produced by tools during the run (e.g. screenshots)
   let streamingImages = $state<{ name: string; data_url: string }[]>([]);
   // Which message is currently being read aloud (per-reply speaker button)
@@ -1104,11 +1105,10 @@
             break;
           }
           case "sources":
-            for (const src of payload?.sources || []) {
-              if (src?.url && !streamingSources.some((s) => s.url === src.url)) {
-                streamingSources = [...streamingSources, src];
-              }
-            }
+            // The runtime sends the current bounded snapshot, not a delta.
+            // Replacing it keeps numbering and provider-first order identical
+            // to the persisted message after the run finishes.
+            streamingSources = normalizeSources(payload?.sources);
             break;
           case "image":
             if (payload?.data_url) {
@@ -1782,6 +1782,8 @@
       pausedRunId = null;
       streamingText = "";
       streamingTool = null;
+      streamingSources = [];
+      streamingImages = [];
       notify("Stopped the active run.", "success");
     } catch (e) {
       notify(`Could not stop the run: ${String(e)}`, "error");
@@ -2982,7 +2984,7 @@
             {@const isModelError = typeof message.content === "string" && message.content.includes("⚠️ **Model Error:**")}
             {@const rawContent = typeof message.content === "string" ? message.content : message.content?.text || JSON.stringify(message.content)}
             {@const hasChecklist = message.content?.type === "Checklist" || (typeof message.content === "object" && message.content?.items)}
-            {@const messageSources = Array.isArray(message.content?.sources) ? message.content.sources : []}
+            {@const messageSources = normalizeSources(message.content?.sources)}
             {@const messageImages = Array.isArray(message.attachments) ? message.attachments.filter((a: any) => a?.is_image && a?.data) : []}
             {@const messageMedia = Array.isArray(message.attachments) ? message.attachments.filter((a: any) => a?.data && !a?.is_image && /^(audio|video)\//i.test(a?.mime_type || "")) : []}
             {@const messageDocs = Array.isArray(message.attachments) ? message.attachments.filter((a: any) => a?.data && !a?.is_image && !/^(audio|video)\//i.test(a?.mime_type || "")) : []}

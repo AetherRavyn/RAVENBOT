@@ -172,7 +172,9 @@ export function estimateMessageHeight(message: any, leadingGap = 0): number {
     : 0;
   const media = Math.min(6, attachments);
   const tools = Array.isArray(content?.tools) ? Math.min(8, content.tools.length) : 0;
+  const sources = Array.isArray(content?.sources) ? Math.min(10, content.sources.length) : 0;
+  const sourceRows = sources > 0 ? 1 + Math.ceil(sources / 3) : 0;
   const body = Math.min(2_400, lines * 20 + codeBlocks * 140 + tools * 24);
-  const height = 64 + body + media * 180 + Math.max(0, leadingGap);
+  const height = 64 + body + media * 180 + sourceRows * 24 + Math.max(0, leadingGap);
   return Math.min(3_200, Math.max(64, height));
 }

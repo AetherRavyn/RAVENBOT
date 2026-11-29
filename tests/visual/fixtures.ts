@@ -66,8 +66,32 @@ const messages = [
     id: "message-2",
     thread_id: "thread-1",
     role: "assistant",
-    content:
-      "## Findings\n\n1. **Session cookies** need `Secure` and `HttpOnly`.\n2. **Token refresh** should rotate the refresh token.\n3. **Failed logins** need a bounded rate limit.\n\nI would fix the cookie flags first, then add rotation and a focused test.",
+    content: {
+      type: "Text",
+      text:
+        "## Findings\n\n1. **Session cookies** need `Secure` and `HttpOnly`.\n2. **Token refresh** should rotate the refresh token.\n3. **Failed logins** need a bounded rate limit.\n\nI would fix the cookie flags first, then add rotation and a focused test.",
+      sources: [
+        {
+          url: "https://docs.example.com/auth#cookies",
+          title: "Session cookie guidance",
+          snippet: "Set Secure and HttpOnly on authentication cookies.",
+          provider: "openai",
+        },
+        {
+          url: "https://research.example.org/token-rotation",
+          title: "Refresh token rotation",
+          provider: "openrouter",
+        },
+        {
+          url: "https://docs.example.com/auth#refresh",
+          title: "Duplicate provider annotation",
+        },
+        {
+          url: "https://owasp.org/www-community/attacks/Brute-force_attack",
+          title: "OWASP brute-force guidance",
+        },
+      ],
+    },
     attachments: [],
     reactions: [],
     created_at: "2026-11-28T09:01:00Z",
@@ -88,8 +112,27 @@ const officeMessages = [
     id: "office-message-2",
     thread_id: "room-thread-1",
     role: "assistant",
-    content:
-      "## Release readiness\n\n- Unit tests: **passed**\n- Migration 083: **reviewed**\n- Rollback: **documented**\n- Remaining check: a human approval for the production tag.",
+    content: {
+      type: "Text",
+      text:
+        "## Release readiness\n\n- Unit tests: **passed**\n- Migration 083: **reviewed**\n- Rollback: **documented**\n- Remaining check: a human approval for the production tag.",
+      sources: [
+        {
+          url: "https://docs.example.com/releases/rollback",
+          title: "Rollback runbook",
+          snippet: "Verify the previous artifact before approving the production tag.",
+          provider: "anthropic",
+        },
+        {
+          url: "https://tests.example.org/migration-083",
+          title: "Migration 083 checks",
+        },
+        {
+          url: "https://docs.example.com/releases/rollback#verification",
+          title: "Duplicate citation",
+        },
+      ],
+    },
     attachments: [],
     reactions: [],
     created_at: "2026-11-28T09:02:00Z",

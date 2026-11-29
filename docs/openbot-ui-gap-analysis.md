@@ -193,16 +193,49 @@ growth gate.
 - CI installs Chromium and runs `bun run test:visual`; local updates use
   `bun run test:visual:update`.
 
-## Recommended next slice
+### P1 — Provider-native grounding — shipped
 
-1. **Provider-native grounding** — carry provider citation payloads into the
-   existing source-chip pipeline instead of only harvesting tool results.
+Research answers no longer depend on a search tool happening to return a URL.
+Native provider citations now flow through the same source chips used by
+tool-harvested evidence in 1:1 chat and office lanes.
+
+- A shared bounded `Source` model validates HTTP(S) URLs, rejects credentials
+  and metadata/link-local targets, caps text and source counts, canonicalizes
+  duplicates, and preserves optional provider provenance.
+- OpenAI/OpenRouter annotations, Perplexity and xAI search metadata, and
+  Anthropic web-search citations are parsed from streaming and non-streaming
+  responses. Gemini grounding chunks are also accepted when a compatible
+  gateway includes them in an otherwise supported completion envelope.
+  Malformed entries are skipped without losing an otherwise valid answer.
+- Provider citations stay ahead of tool sources in the final ten-source
+  snapshot. Duplicate tool results enrich a provider citation rather than
+  creating a second chip.
+- Live `sources` events now carry `bot_id` and the complete current snapshot,
+  fixing office-lane attribution and keeping live numbering identical to the
+  persisted message.
+- Citations survive tool rounds, pause/resume checkpoints, and interrupted
+  streams. The frontend normalizes persisted IPC data and revalidates URLs
+  immediately before opening them.
+- Chat and office visual fixtures now include native citations, tool evidence,
+  and a fragment duplicate so the merged result is covered by snapshots.
+
+This slice parses grounding metadata; it does **not** automatically enable a
+provider's hosted search, invent a search capability, or treat a provider URL
+as proof that the page supports a claim.
+
+## Next candidate
+
+Provider-hosted search activation and inline citation anchors remain separate,
+explicit opt-in work. They need provider-supported cost/domain controls and
+inline clickable markers wherever a provider's displayed-citation terms require
+them; footer chips alone are not a substitute.
 
 ## Verification
 
-- Rust workspace: 1,325 passed, 0 failed, 17 ignored across the current suite.
-- Frontend: 1,183 passed across 175 files.
+- Rust workspace: 1,346 passed, 0 failed, 17 ignored across the current suite.
+- Frontend: 1,195 passed across 176 files.
 - Locale parity: 3,212 keys in each of the twelve dictionaries.
 - Visual regression: 6 Playwright snapshots passed on Chromium.
 - `svelte-check`: 0 errors, 0 warnings.
+- Clippy: completed with only the existing Rust 1.100 report-only warnings.
 - Production build: clean.

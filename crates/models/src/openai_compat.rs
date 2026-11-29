@@ -8,7 +8,7 @@ use ravenbot_core::ModelProvider;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
+    citations, streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
     StreamAccumulator, StreamChunk, ToolDefinition, Usage,
 };
 
@@ -161,10 +161,12 @@ impl OpenAiCompatibleProvider {
             )));
         }
 
+        let provider_name = format!("{:?}", self.provider).to_ascii_lowercase();
         if let Some(on_delta) = on_delta {
             let mut acc = StreamAccumulator::new();
             let mut completed = false;
             let saw_done = streaming::consume_sse(response, |json| {
+                acc.push_citations(json, &provider_name);
                 if json
                     .get("choices")
                     .and_then(|choices| choices.get(0))
@@ -189,10 +191,10 @@ impl OpenAiCompatibleProvider {
                 }
                 if let Some(choice) = json.get("choices").and_then(|c| c.get(0)) {
                     if let Some(delta) = choice.get("delta") {
-                        if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                        if let Some(text) = streaming::openai_content_text(delta.get("content")) {
                             if !text.is_empty() {
-                                acc.push_text(text);
-                                on_delta(StreamChunk::Text(text));
+                                acc.push_text(&text);
+                                on_delta(StreamChunk::Text(&text));
                             }
                         }
                         // Reasoning, on its own tagged channel. `enable_reasoning`
@@ -222,15 +224,19 @@ impl OpenAiCompatibleProvider {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(|error| streaming::preserve_stream_error(error, &acc))?;
             if !completed && !saw_done {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
+                    sources: acc.sources().to_vec(),
                 });
             }
             Ok(acc.finish())
         } else {
-            let chat_response: ChatResponse = response.json().await.map_err(ModelError::Http)?;
+            let raw: serde_json::Value = response.json().await.map_err(ModelError::Http)?;
+            let chat_response: ChatResponse =
+                serde_json::from_value(raw.clone()).map_err(ModelError::Serialization)?;
             let choice = chat_response
                 .choices
                 .first()
@@ -265,10 +271,11 @@ impl OpenAiCompatibleProvider {
                 });
 
             Ok(ModelResponse {
-                content: choice.message.content.clone(),
+                content: streaming::openai_content_text(choice.message.content.as_ref()),
                 tool_calls,
                 usage,
                 reasoning: None,
+                sources: citations::extract_citations(&raw, &provider_name),
             })
         }
     }
@@ -423,7 +430,7 @@ struct Choice {
 
 #[derive(Debug, Deserialize)]
 struct ResponseMessage {
-    content: Option<String>,
+    content: Option<serde_json::Value>,
     tool_calls: Option<Vec<ToolCallResponse>>,
 }
 
@@ -630,4 +637,205 @@ pub fn openai_compat_with_base(
         _ => "",
     };
     OpenAiCompatibleProvider::new(api_key, base_url, default_model, provider)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 8_192];
+            let header_end = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    panic!("request ended before headers");
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(position) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break position + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        (format!("http://{address}/v1"), task)
+    }
+
+    #[tokio::test]
+    async fn nonstreaming_perplexity_search_results_become_sources() {
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "Grounded answer"}}],
+            "search_results": [{
+                "url": "https://example.com/docs",
+                "title": "Docs",
+                "snippet": "Supporting passage"
+            }],
+            "citations": ["https://example.com/docs#duplicate", "file:///tmp/secret"],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+        })
+        .to_string();
+        let (base_url, server) = serve_once(body).await;
+        let provider = OpenAiCompatibleProvider::new(
+            Some("test-key".to_string()),
+            base_url,
+            "sonar",
+            ModelProvider::Perplexity,
+        );
+        let response = provider
+            .complete(&[Message::text("user", "research this")], &[], 0.2, 100)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(response.content.as_deref(), Some("Grounded answer"));
+        assert_eq!(response.sources.len(), 1);
+        assert_eq!(response.sources[0].title, "Docs");
+        assert_eq!(
+            response.sources[0].snippet.as_deref(),
+            Some("Supporting passage")
+        );
+        assert_eq!(response.sources[0].provider.as_deref(), Some("perplexity"));
+    }
+
+    #[tokio::test]
+    async fn streaming_annotations_and_incomplete_citations_are_preserved() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Grounded \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://example.com/a\",\"title\":\"A\",\"content\":\"Excerpt\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .to_string();
+        let (base_url, server) = serve_once(body).await;
+        let provider = OpenAiCompatibleProvider::new(
+            Some("test-key".to_string()),
+            base_url,
+            "search-model",
+            ModelProvider::OpenAI,
+        );
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = deltas.clone();
+        let on_delta: DeltaCallback = Arc::new(move |chunk| {
+            if let StreamChunk::Text(text) = chunk {
+                captured.lock().unwrap().push(text.to_string());
+            }
+        });
+        let response = provider
+            .complete_stream(
+                &[Message::text("user", "research this")],
+                &[],
+                0.2,
+                100,
+                on_delta,
+                false,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(response.content.as_deref(), Some("Grounded answer"));
+        assert_eq!(deltas.lock().unwrap().concat(), "Grounded answer");
+        assert_eq!(response.sources.len(), 1);
+        assert_eq!(response.sources[0].snippet.as_deref(), Some("Excerpt"));
+    }
+
+    #[tokio::test]
+    async fn malformed_stream_chunks_preserve_prior_text_and_citations() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://example.com/partial\",\"title\":\"Partial\"}}]}}]}\n\n",
+            "data: {truncated\n\n",
+        )
+        .to_string();
+        let (base_url, server) = serve_once(body).await;
+        let provider = OpenAiCompatibleProvider::new(
+            Some("test-key".to_string()),
+            base_url,
+            "search-model",
+            ModelProvider::OpenAI,
+        );
+        let error = provider
+            .complete_stream(
+                &[Message::text("user", "research this")],
+                &[],
+                0.2,
+                100,
+                Arc::new(|_| {}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        match error {
+            ModelError::IncompleteStream { partial, sources } => {
+                assert_eq!(partial, "Partial");
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources[0].url, "https://example.com/partial");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_stream_returns_complete_citations() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://example.com/partial\",\"title\":\"Partial\"}}]}}]}\n\n",
+        )
+        .to_string();
+        let (base_url, server) = serve_once(body).await;
+        let provider = OpenAiCompatibleProvider::new(
+            Some("test-key".to_string()),
+            base_url,
+            "search-model",
+            ModelProvider::OpenAI,
+        );
+        let error = provider
+            .complete_stream(
+                &[Message::text("user", "research this")],
+                &[],
+                0.2,
+                100,
+                Arc::new(|_| {}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        match error {
+            ModelError::IncompleteStream { partial, sources } => {
+                assert_eq!(partial, "Partial");
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources[0].url, "https://example.com/partial");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
 }

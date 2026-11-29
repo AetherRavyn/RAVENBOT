@@ -1,5 +1,7 @@
 // RAVENBOT TypeScript types (mirrors Rust types from crates/core)
 
+import type { WebSource } from "$lib/sources";
+
 export type BotStatus = "idle" | "thinking" | "running_tool" | "waiting_on_user" | "paused";
 
 export type SandboxTier = "os_level" | "docker" | "host";
@@ -134,7 +136,7 @@ export type MessageContent =
   | {
       type: "Text";
       text: string;
-      sources?: unknown[];
+      sources?: WebSource[];
       reasoning?: string | null;
       tools?: ToolTrace[];
       spans?: TraceSpan[];

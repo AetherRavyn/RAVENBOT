@@ -10,6 +10,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub mod anthropic;
+pub mod citations;
 pub mod commandcode;
 pub mod discovery;
 pub mod local;
@@ -128,9 +129,13 @@ pub enum ModelError {
     #[error("Auth error: {0}")]
     Auth(String),
     /// The HTTP stream ended without the provider's terminal signal. The
-    /// partial text is preserved so the runtime can persist it honestly.
+    /// partial text and any complete citations are preserved so the runtime can
+    /// persist the answer honestly.
     #[error("model stream ended before completion")]
-    IncompleteStream { partial: String },
+    IncompleteStream {
+        partial: String,
+        sources: Vec<ravenbot_core::Source>,
+    },
 }
 
 /// A message in the conversation
@@ -305,6 +310,9 @@ pub struct ModelResponse {
     /// Chain-of-thought reasoning (extended thinking), if any
     #[serde(default)]
     pub reasoning: Option<String>,
+    /// Native provider citations/grounding sources for this response.
+    #[serde(default)]
+    pub sources: Vec<ravenbot_core::Source>,
 }
 
 /// Token usage information

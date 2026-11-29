@@ -203,6 +203,15 @@ pub struct MessageReaction {
     pub created_at: DateTime<Utc>,
 }
 
+/// Most citations one assistant message keeps. The cap bounds both persisted
+/// message JSON and the number of live source events emitted during a run.
+pub const MAX_MESSAGE_SOURCES: usize = 10;
+/// Longest accepted source URL.
+pub const MAX_SOURCE_URL_CHARS: usize = 2_000;
+/// Longest source title or supporting snippet.
+pub const MAX_SOURCE_TITLE_CHARS: usize = 300;
+pub const MAX_SOURCE_SNIPPET_CHARS: usize = 1_000;
+
 /// A web source (citation) backing an assistant answer
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Source {
@@ -213,6 +222,167 @@ pub struct Source {
     /// Optional snippet of the supporting content
     #[serde(default)]
     pub snippet: Option<String>,
+    /// Provider that supplied native grounding metadata; tool sources leave this unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+impl Source {
+    /// Validate and bound untrusted provider/tool citation metadata. Only web
+    /// URLs can reach the platform opener; control characters and oversized
+    /// fields are dropped rather than persisted.
+    pub fn sanitized(
+        raw_url: &str,
+        raw_title: Option<&str>,
+        raw_snippet: Option<&str>,
+    ) -> Option<Self> {
+        Self::sanitized_with_provider(raw_url, raw_title, raw_snippet, None)
+    }
+
+    /// Provider-aware variant used by native citation parsers.
+    pub fn sanitized_with_provider(
+        raw_url: &str,
+        raw_title: Option<&str>,
+        raw_snippet: Option<&str>,
+        provider: Option<&str>,
+    ) -> Option<Self> {
+        let url = raw_url.trim();
+        if url.is_empty()
+            || url.chars().count() > MAX_SOURCE_URL_CHARS
+            || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            || url.contains('\\')
+        {
+            return None;
+        }
+        let lower = url.to_ascii_lowercase();
+        let authority = lower
+            .strip_prefix("http://")
+            .or_else(|| lower.strip_prefix("https://"))
+            .unwrap_or_default();
+        let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() {
+            return None;
+        }
+        let parsed = crate::net::validate_http_url(url).ok()?;
+        let url = parsed.to_string();
+        if url.chars().count() > MAX_SOURCE_URL_CHARS {
+            return None;
+        }
+        let title = raw_title
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&url);
+        let snippet = raw_snippet
+            .map(str::trim)
+            .filter(|snippet| !snippet.is_empty());
+        Some(Self {
+            url: url.to_string(),
+            title: clip_source_text(title, MAX_SOURCE_TITLE_CHARS),
+            snippet: snippet.map(|text| clip_source_text(text, MAX_SOURCE_SNIPPET_CHARS)),
+            provider: provider
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| clip_source_text(value, 40)),
+        })
+    }
+
+    /// Stable identity for citation deduplication. Fragments are ignored because
+    /// two provider annotations often point at different spans of one document.
+    pub fn dedupe_key(&self) -> String {
+        let Ok(mut url) = crate::net::validate_http_url(&self.url) else {
+            return self.url.clone();
+        };
+        url.set_fragment(None);
+        url.to_string()
+    }
+}
+
+fn clip_source_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Append a source once, preserving provider/tool order and the global cap.
+/// Returns `true` when the collection changed, including duplicate metadata
+/// enrichment, so callers can publish an updated live snapshot.
+pub fn push_source_unique(sources: &mut Vec<Source>, source: Source) -> bool {
+    let key = source.dedupe_key();
+    if let Some(existing) = sources
+        .iter_mut()
+        .find(|existing| existing.dedupe_key() == key)
+    {
+        let mut changed = false;
+        if existing.title == existing.url && source.title != source.url {
+            existing.title = source.title;
+            changed = true;
+        }
+        if existing.snippet.is_none() && source.snippet.is_some() {
+            existing.snippet = source.snippet;
+            changed = true;
+        }
+        if existing.provider.is_none() && source.provider.is_some() {
+            existing.provider = source.provider;
+            changed = true;
+        }
+        return changed;
+    }
+    if sources.len() >= MAX_MESSAGE_SOURCES {
+        return false;
+    }
+    sources.push(source);
+    true
+}
+
+/// Run-wide citation accumulator. Provider citations are kept ahead of tool
+/// sources so ten early search results cannot crowd out citations from the final
+/// answer. Duplicates enrich the provider copy without changing its position.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceAccumulator {
+    provider: Vec<Source>,
+    tools: Vec<Source>,
+}
+
+impl SourceAccumulator {
+    pub fn push_provider(&mut self, source: Source) -> bool {
+        push_source_unique(&mut self.provider, source)
+    }
+
+    pub fn extend_provider(&mut self, sources: impl IntoIterator<Item = Source>) -> bool {
+        let mut changed = false;
+        for source in sources {
+            changed |= self.push_provider(source);
+        }
+        changed
+    }
+
+    pub fn push_tool(&mut self, source: Source) -> bool {
+        push_source_unique(&mut self.tools, source)
+    }
+
+    pub fn extend_tool(&mut self, sources: impl IntoIterator<Item = Source>) -> bool {
+        let mut changed = false;
+        for source in sources {
+            changed |= self.push_tool(source);
+        }
+        changed
+    }
+
+    /// Stable bounded snapshot used for live events and final persistence.
+    pub fn snapshot(&self) -> Vec<Source> {
+        let mut merged = self.provider.clone();
+        for source in &self.tools {
+            push_source_unique(&mut merged, source.clone());
+        }
+        merged
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.provider.is_empty() && self.tools.is_empty()
+    }
 }
 
 /// Content of a message - can be plain text or structured
@@ -623,6 +793,114 @@ mod tests {
                 .role,
             MessageRole::User
         );
+    }
+
+    #[test]
+    fn sources_are_bounded_web_only_and_deduplicated() {
+        let source = Source::sanitized(
+            " https://example.com/a#section ",
+            Some("  Example title  "),
+            Some(" supporting text "),
+        )
+        .expect("web source");
+        assert_eq!(source.url, "https://example.com/a#section");
+        assert_eq!(source.title, "Example title");
+        assert_eq!(source.snippet.as_deref(), Some("supporting text"));
+        assert_eq!(source.dedupe_key(), "https://example.com/a");
+
+        let mut sources = Vec::new();
+        assert!(push_source_unique(&mut sources, source.clone()));
+        assert!(!push_source_unique(
+            &mut sources,
+            Source::sanitized("https://example.com/a#other", None, None).unwrap(),
+        ));
+        assert_eq!(sources.len(), 1);
+
+        let mut enriched =
+            vec![Source::sanitized("https://example.com/enrich", None, None).unwrap()];
+        assert!(push_source_unique(
+            &mut enriched,
+            Source::sanitized_with_provider(
+                "https://example.com/enrich#part",
+                Some("Better title"),
+                Some("Better snippet"),
+                Some("openai"),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(enriched[0].title, "Better title");
+        assert_eq!(enriched[0].snippet.as_deref(), Some("Better snippet"));
+        assert_eq!(enriched[0].provider.as_deref(), Some("openai"));
+        for unsafe_url in [
+            "javascript:alert(1)",
+            "file:///tmp/secret",
+            "http://",
+            "http:///path",
+            "https://example.com/a b",
+            "https://user:pass@example.com/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal/computeMetadata/v1",
+            "http://metadata.google.internal./computeMetadata/v1",
+            "http://[fd00:ec2::254]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[fe90::1]/",
+        ] {
+            assert!(
+                Source::sanitized(unsafe_url, None, None).is_none(),
+                "{unsafe_url}"
+            );
+        }
+        let long = Source::sanitized(
+            "https://example.com",
+            Some(&"t".repeat(MAX_SOURCE_TITLE_CHARS + 20)),
+            Some(&"s".repeat(MAX_SOURCE_SNIPPET_CHARS + 20)),
+        )
+        .unwrap();
+        assert_eq!(long.title.chars().count(), MAX_SOURCE_TITLE_CHARS + 1);
+        assert_eq!(
+            long.snippet.unwrap().chars().count(),
+            MAX_SOURCE_SNIPPET_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn source_accumulator_prioritizes_provider_citations_and_enriches_duplicates() {
+        let mut accumulator = SourceAccumulator::default();
+        accumulator.push_tool(
+            Source::sanitized("https://example.com/doc", None, Some("Tool excerpt")).unwrap(),
+        );
+        accumulator.push_provider(
+            Source::sanitized_with_provider(
+                "https://example.com/doc#citation",
+                Some("Provider title"),
+                None,
+                Some("openai"),
+            )
+            .unwrap(),
+        );
+        accumulator
+            .push_tool(Source::sanitized("https://example.com/tool", Some("Tool"), None).unwrap());
+        let snapshot = accumulator.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].title, "Provider title");
+        assert_eq!(snapshot[0].snippet.as_deref(), Some("Tool excerpt"));
+        assert_eq!(snapshot[0].provider.as_deref(), Some("openai"));
+        assert_eq!(snapshot[1].url, "https://example.com/tool");
+
+        let restored: SourceAccumulator =
+            serde_json::from_value(serde_json::to_value(&accumulator).unwrap()).unwrap();
+        assert_eq!(restored.snapshot(), snapshot);
+    }
+
+    #[test]
+    fn legacy_sources_decode_without_provider_metadata() {
+        let source: Source = serde_json::from_value(serde_json::json!({
+            "url": "https://example.com",
+            "title": "Example"
+        }))
+        .expect("legacy source");
+        assert!(source.provider.is_none());
+        assert!(source.snippet.is_none());
     }
 
     #[test]

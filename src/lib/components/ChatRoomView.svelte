@@ -103,6 +103,7 @@
   import { persistedContextUsage } from "$lib/chat/contextPersistence";
   import ImageGallery from "$lib/components/chat/ImageGallery.svelte";
   import SourceChips from "$lib/components/chat/SourceChips.svelte";
+  import { normalizeSources, type WebSource } from "$lib/sources";
   import { decodeMessages } from "$lib/ipc/decode";
   import FileAttachmentCard from "$lib/components/chat/FileAttachmentCard.svelte";
   import MarkdownRenderer from "$lib/components/MarkdownRenderer.svelte";
@@ -660,7 +661,7 @@
     rounds: string[];
   }
   let lanes = $state<Record<string, Lane>>({});
-  let laneSources = $state<Record<string, any[]>>({});
+  let laneSources = $state<Record<string, WebSource[]>>({});
   let laneImages = $state<Record<string, { name: string; data_url: string }[]>>({});
   // Current tool each agent is running (live)
   let agentTool = $state<Record<string, string>>({});
@@ -1712,14 +1713,8 @@
           if (!botId) return;
           if (tid) botToThread.set(botId, tid);
           const key = threadToNode.get(tid) || `bot:${botId}`;
-          const current = laneSources[key] || [];
-          const next = [...current];
-          for (const source of p.sources || []) {
-            if (source?.url && !next.some((existing) => existing.url === source.url)) {
-              next.push(source);
-            }
-          }
-          if (next.length !== current.length) {
+          const next = normalizeSources(p.sources);
+          if (next.length > 0) {
             laneSources = { ...laneSources, [key]: next };
             scrollToBottom();
           }
@@ -2920,7 +2915,7 @@
           {@const messageImages = messageAttachments.filter((a: any) => a.is_image)}
           {@const messageMedia = messageAttachments.filter((a: any) => !a.is_image && /^(audio|video)\//i.test(a.mime_type || ""))}
           {@const messageDocs = messageAttachments.filter((a: any) => !a.is_image && !/^(audio|video)\//i.test(a.mime_type || ""))}
-          {@const messageSources = Array.isArray(msg.content?.sources) ? msg.content.sources : []}
+          {@const messageSources = normalizeSources(msg.content?.sources)}
 
           {#snippet messageAttachmentsBlock()}
             {#if messageImages.length}

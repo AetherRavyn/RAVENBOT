@@ -5,7 +5,7 @@ use ravenbot_core::ModelProvider;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
+    citations, streaming, DeltaCallback, Message, ModelError, ModelProviderTrait, ModelResponse,
     StreamAccumulator, StreamChunk, ToolDefinition, Usage,
 };
 
@@ -70,7 +70,7 @@ struct Choice {
 
 #[derive(Debug, Deserialize)]
 struct ResponseMessage {
-    content: Option<String>,
+    content: Option<serde_json::Value>,
     tool_calls: Option<Vec<ToolCallResponse>>,
 }
 
@@ -212,6 +212,7 @@ impl OpenAIProvider {
             let mut acc = StreamAccumulator::new();
             let mut completed = false;
             let saw_done = streaming::consume_sse(response, |json| {
+                acc.push_citations(json, "openai");
                 if json
                     .get("choices")
                     .and_then(|choices| choices.get(0))
@@ -236,10 +237,10 @@ impl OpenAIProvider {
                 }
                 if let Some(choice) = json.get("choices").and_then(|c| c.get(0)) {
                     if let Some(delta) = choice.get("delta") {
-                        if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                        if let Some(text) = streaming::openai_content_text(delta.get("content")) {
                             if !text.is_empty() {
-                                acc.push_text(text);
-                                on_delta(StreamChunk::Text(text));
+                                acc.push_text(&text);
+                                on_delta(StreamChunk::Text(&text));
                             }
                         }
                         // Reasoning, on its own tagged channel. `enable_reasoning`
@@ -269,16 +270,20 @@ impl OpenAIProvider {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(|error| streaming::preserve_stream_error(error, &acc))?;
             if !completed && !saw_done {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
+                    sources: acc.sources().to_vec(),
                 });
             }
             Ok(acc.finish())
         } else {
             // Non-streaming path
-            let chat_response: ChatResponse = response.json().await.map_err(ModelError::Http)?;
+            let raw: serde_json::Value = response.json().await.map_err(ModelError::Http)?;
+            let chat_response: ChatResponse =
+                serde_json::from_value(raw.clone()).map_err(ModelError::Serialization)?;
 
             let choice = chat_response
                 .choices
@@ -314,10 +319,11 @@ impl OpenAIProvider {
                 });
 
             Ok(ModelResponse {
-                content: choice.message.content.clone(),
+                content: streaming::openai_content_text(choice.message.content.as_ref()),
                 tool_calls,
                 usage,
                 reasoning: None,
+                sources: citations::extract_citations(&raw, "openai"),
             })
         }
     }

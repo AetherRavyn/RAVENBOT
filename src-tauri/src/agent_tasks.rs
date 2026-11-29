@@ -554,6 +554,7 @@ mod tests {
                 output_tokens: 5,
             },
             reasoning: None,
+            sources: Vec::new(),
         }
     }
 
