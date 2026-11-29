@@ -19,7 +19,7 @@ pub enum MigrationError {
 /// else, because that is the only thing it can honestly describe: a database
 /// whose `_migrations` table tops out at 23 is at 23, whatever an earlier
 /// constant still says.
-pub const CURRENT_VERSION: i32 = 85;
+pub const CURRENT_VERSION: i32 = 86;
 
 /// SQL for each migration version
 const MIGRATIONS: &[(i32, &str)] = &[
@@ -147,6 +147,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (83, include_str!("migrations/083_task_actors.sql")),
     (84, include_str!("migrations/084_task_start_grace.sql")),
     (85, include_str!("migrations/085_sidebar_sections.sql")),
+    (86, include_str!("migrations/086_hosted_web_search.sql")),
 ];
 
 /// Split a migration into executable statements without breaking trigger
@@ -240,7 +241,7 @@ pub async fn run(pool: &SqlitePool) -> Result<(), super::DbError> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_sql_statements;
+    use super::{split_sql_statements, MIGRATIONS};
 
     #[test]
     fn trigger_bodies_are_not_split_into_broken_statements() {
@@ -336,6 +337,104 @@ CREATE INDEX i ON t(kind);
                 .await
                 .expect("unbound device");
         assert_eq!(unbound, None);
+    }
+
+    #[tokio::test]
+    async fn hosted_web_search_migration_from_85_adds_nullable_columns_and_backfills() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+        )
+        .execute(&pool)
+        .await
+        .expect("migration ledger");
+
+        // Build the real v85 schema rather than dropping columns from v86, so
+        // the test exercises the same pending-migration path as an upgrade.
+        for &(version, sql) in MIGRATIONS.iter().take_while(|(version, _)| *version <= 85) {
+            for statement in split_sql_statements(sql) {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .execute(&pool)
+                    .await
+                    .unwrap_or_else(|error| panic!("migration {version}: {error}"));
+            }
+            sqlx::query("INSERT INTO _migrations (version) VALUES (?)")
+                .bind(version)
+                .execute(&pool)
+                .await
+                .expect("record v85 migration");
+        }
+
+        sqlx::query("INSERT INTO bots (id, name) VALUES ('bot-1', 'Legacy bot')")
+            .execute(&pool)
+            .await
+            .expect("legacy bot");
+        sqlx::query(
+            "INSERT INTO threads (id, bot_id, title)
+             VALUES ('thread-1', 'bot-1', 'Legacy thread')",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy thread");
+        sqlx::query(
+            "INSERT INTO runs (id, bot_id, thread_id)
+             VALUES ('run-1', 'bot-1', 'thread-1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy run");
+        sqlx::query(
+            "INSERT INTO agent_tasks
+                (id, owner_bot_id, target_bot_id, title, instruction, created_at, updated_at)
+             VALUES ('task-1', 'bot-1', 'bot-1', 'Legacy task', 'Wait',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy task");
+
+        crate::migrations::run(&pool).await.expect("upgrade to v86");
+        let version: i32 = sqlx::query_scalar("SELECT MAX(version) FROM _migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("current version");
+        assert_eq!(version, 86);
+        assert_eq!(super::CURRENT_VERSION, 86);
+
+        let run_snapshot: Option<i64> =
+            sqlx::query_scalar("SELECT hosted_web_search FROM runs WHERE id = 'run-1'")
+                .fetch_one(&pool)
+                .await
+                .expect("run snapshot");
+        let task_snapshot: Option<i64> =
+            sqlx::query_scalar("SELECT hosted_web_search FROM agent_tasks WHERE id = 'task-1'")
+                .fetch_one(&pool)
+                .await
+                .expect("task snapshot");
+        assert_eq!(run_snapshot, Some(0));
+        assert_eq!(task_snapshot, Some(0));
+
+        for table in ["runs", "agent_tasks"] {
+            let columns: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT name, type, \"notnull\" FROM pragma_table_info('{table}')"
+            )))
+            .fetch_all(&pool)
+            .await
+            .expect("table columns");
+            let column = columns
+                .into_iter()
+                .find(|(name, _, _)| name == "hosted_web_search")
+                .expect("hosted search column");
+            assert_eq!(column.1, "INTEGER");
+            assert_eq!(column.2, 0, "{table}.hosted_web_search must stay nullable");
+        }
     }
 
     #[tokio::test]

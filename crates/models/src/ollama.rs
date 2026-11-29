@@ -324,6 +324,7 @@ impl OllamaProvider {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
                     sources: acc.sources().to_vec(),
+                    citation_anchors: acc.citation_anchors(),
                 });
             }
             Ok(acc.finish())
@@ -359,19 +360,29 @@ impl OllamaProvider {
                 })
                 .unwrap_or_default();
 
+            let content = if content.is_empty() {
+                None
+            } else {
+                Some(content)
+            };
+            let sources = citations::extract_citations(&raw, "ollama");
+            let citation_anchors = citations::normalize_openai_citation_anchors(
+                content.as_deref().unwrap_or(""),
+                &sources,
+                &citations::extract_openai_citation_anchors(&raw),
+            );
+
             Ok(ModelResponse {
-                content: if content.is_empty() {
-                    None
-                } else {
-                    Some(content)
-                },
+                content,
                 tool_calls,
                 usage: Usage {
                     input_tokens: chat_response.prompt_eval_count,
                     output_tokens: chat_response.eval_count,
+                    ..Usage::default()
                 },
                 reasoning: None,
-                sources: citations::extract_citations(&raw, "ollama"),
+                sources,
+                citation_anchors,
             })
         }
     }

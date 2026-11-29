@@ -95,6 +95,10 @@ pub struct BotConfig {
     /// Off by default; blocked entirely on Wayland unless explicitly allowed.
     #[serde(default)]
     pub host_control: bool,
+    /// Explicitly allow provider-hosted web search for this agent.
+    /// Omitted when false so existing signed bundles keep their canonical shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hosted_web_search: bool,
     /// Project folder this agent works in (None = inherit the office/channel).
     #[serde(default)]
     pub working_folder: Option<String>,
@@ -122,6 +126,7 @@ impl Default for BotConfig {
             voice_id: None,
             auto_read: false,
             host_control: false,
+            hosted_web_search: false,
             working_folder: None,
             job_id: None,
         }
@@ -271,6 +276,54 @@ mod tests {
         let back: BotConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
         assert_eq!(back.voice_id.as_deref(), Some("nova"));
         assert!(back.auto_read);
+    }
+
+    #[test]
+    fn hosted_web_search_defaults_off_without_changing_legacy_config_json() {
+        let legacy = serde_json::json!({
+            "model_provider": "openrouter",
+            "model_id": "anthropic/claude-3-5-sonnet",
+            "fallback_provider": null,
+            "fallback_model": null,
+            "sandbox_tier": "os_level",
+            "max_tokens": 4096,
+            "temperature": serde_json::json!(0.7_f32),
+            "custom_prompt": null,
+            "max_tool_rounds": null,
+            "voice_id": null,
+            "auto_read": false,
+            "host_control": false,
+            "working_folder": null,
+            "job_id": null
+        });
+        let decoded: BotConfig = serde_json::from_value(legacy.clone()).expect("legacy config");
+        assert!(!decoded.hosted_web_search);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("serialized legacy config"),
+            legacy,
+            "the default-off field must not alter signed bundle canonicalization"
+        );
+
+        let minimal: BotConfig = serde_json::from_value(serde_json::json!({
+            "model_provider": "openrouter",
+            "model_id": "anthropic/claude-3-5-sonnet",
+            "sandbox_tier": "os_level"
+        }))
+        .expect("minimal legacy config");
+        assert!(!minimal.hosted_web_search);
+        assert!(serde_json::to_value(BotConfig::default())
+            .expect("default config")
+            .get("hosted_web_search")
+            .is_none());
+
+        let enabled = BotConfig {
+            hosted_web_search: true,
+            ..BotConfig::default()
+        };
+        let value = serde_json::to_value(&enabled).expect("enabled config");
+        assert_eq!(value["hosted_web_search"], true);
+        let restored: BotConfig = serde_json::from_value(value).expect("enabled round trip");
+        assert!(restored.hosted_web_search);
     }
 
     #[test]

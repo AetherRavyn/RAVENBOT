@@ -63,6 +63,7 @@ test("agent chat", async ({ page }) => {
   await expect(main.getByText("Authentication audit", { exact: true }).first()).toBeVisible();
   await expect(main.getByText("Findings", { exact: true })).toBeVisible();
   await expect(main.getByText("Sources (3)", { exact: true })).toBeVisible();
+  await expect(main.getByRole("button", { name: "Open source 1", exact: true })).toBeVisible();
   await settle(page);
   const switcher = page.locator('button[title="Switch thread"]');
   if ((await switcher.getAttribute("aria-expanded")) === "true") await switcher.click();
@@ -81,6 +82,7 @@ test("office workspace", async ({ page }) => {
   const main = page.locator("#workspace-main");
   await expect(main.getByText("Release readiness", { exact: true })).toBeVisible();
   await expect(main.getByText("Sources (2)", { exact: true })).toBeVisible();
+  await expect(main.getByRole("button", { name: "Open source 1", exact: true })).toBeVisible();
   await settle(page);
   await expect(main).toHaveScreenshot("office.png");
 });

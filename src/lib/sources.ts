@@ -103,6 +103,30 @@ export function validatedSourceUrl(raw: unknown): string | null {
   return typeof raw === "string" ? (parseWebUrl(raw)?.href ?? null) : null;
 }
 
+export type OpenSourceHandler = (url: string) => void | Promise<void>;
+
+/**
+ * The single opener boundary for source chips and inline citation endpoints.
+ *
+ * A caller may supply the view's opener, but it only ever receives a validated,
+ * canonical HTTP(S) URL. The platform opener remains the safe default.
+ */
+export async function openSource(rawUrl: unknown, onOpen?: OpenSourceHandler): Promise<boolean> {
+  const url = validatedSourceUrl(rawUrl);
+  if (!url) return false;
+  try {
+    if (onOpen) await onOpen(url);
+    else {
+      const { openUrl } = await import("@tauri-apps/plugin-opener");
+      await openUrl(url);
+    }
+    return true;
+  } catch (error) {
+    console.error("Failed to open source:", error);
+    return false;
+  }
+}
+
 export function sourceKey(url: string): string {
   const parsed = parseWebUrl(url);
   if (!parsed) return url;
@@ -110,12 +134,27 @@ export function sourceKey(url: string): string {
   return parsed.href;
 }
 
-/** Accept only bounded HTTP(S) objects, deduplicated in first-seen order. */
-export function normalizeSources(value: unknown): WebSource[] {
-  if (!Array.isArray(value)) return [];
+export interface NormalizedSources {
+  sources: WebSource[];
+  /** Original candidate index → final deduplicated source index. */
+  sourceIndexMap: Map<number, number>;
+}
+
+/**
+ * Accept only bounded HTTP(S) objects, deduplicated in first-seen order.
+ *
+ * The index map is kept alongside the display list so persisted citation
+ * anchors can follow sources that were dropped or merged during normalization.
+ */
+export function normalizeSourcesWithMap(value: unknown): NormalizedSources {
   const out: WebSource[] = [];
+  const sourceIndexMap = new Map<number, number>();
+  if (!Array.isArray(value)) return { sources: out, sourceIndexMap };
+
   const positions = new Map<string, number>();
-  for (const raw of value.slice(0, MAX_CANDIDATES)) {
+  const candidates = value.slice(0, MAX_CANDIDATES);
+  for (let originalIndex = 0; originalIndex < candidates.length; originalIndex += 1) {
+    const raw = candidates[originalIndex];
     if (!raw || typeof raw !== "object") continue;
     const candidate = raw as Record<string, unknown>;
     if (typeof candidate.url !== "string") continue;
@@ -137,20 +176,27 @@ export function normalizeSources(value: unknown): WebSource[] {
         : undefined;
     const existingIndex = positions.get(key);
     if (existingIndex !== undefined) {
+      sourceIndexMap.set(originalIndex, existingIndex);
       const existing = out[existingIndex];
       if (existing.title === existing.url && title !== url) existing.title = clip(title, MAX_TITLE_CHARS);
       if (!existing.snippet && snippet) existing.snippet = snippet;
       if (!existing.provider && provider) existing.provider = provider;
       continue;
     }
+    if (out.length >= MAX_SOURCES) continue;
     positions.set(key, out.length);
+    sourceIndexMap.set(originalIndex, out.length);
     out.push({
       url,
       title: clip(title, MAX_TITLE_CHARS),
       ...(snippet ? { snippet } : {}),
       ...(provider ? { provider } : {}),
     });
-    if (out.length >= MAX_SOURCES) break;
   }
-  return out;
+  return { sources: out, sourceIndexMap };
+}
+
+/** Accept only bounded HTTP(S) objects, deduplicated in first-seen order. */
+export function normalizeSources(value: unknown): WebSource[] {
+  return normalizeSourcesWithMap(value).sources;
 }

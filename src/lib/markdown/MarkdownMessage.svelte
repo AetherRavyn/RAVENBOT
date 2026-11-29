@@ -17,10 +17,15 @@
     OFF_THREAD_LEX_MIN_CHARS,
   } from "$lib/markdown/offThread";
   import { tailOffsets } from "$lib/chat/reveal";
+  import type { CitationAnchor } from "$lib/types";
+  import type { OpenSourceHandler, WebSource } from "$lib/sources";
 
   interface Props {
     /** The body to render. */
     content: string;
+    sources?: readonly WebSource[];
+    citation_anchors?: readonly CitationAnchor[];
+    onOpenSource?: OpenSourceHandler;
     /** Whether this body is still being written. */
     streaming?: boolean;
     /**
@@ -38,10 +43,13 @@
 
   let {
     content = "",
+    sources = [],
+    citation_anchors = [],
     streaming = false,
     trailChars = 0,
     class: customClass = "",
     onOpenArtifact,
+    onOpenSource,
   }: Props = $props();
 
   // Streaming bodies stay synchronous: every reveal tick produces a new
@@ -116,6 +124,14 @@
   {#if pending}
     <div class="markdown-pending__body">{content}</div>
   {:else}
-    <MarkdownTokens tokens={tokens} {streaming} {onOpenArtifact} />
+    <MarkdownTokens
+      tokens={tokens}
+      sourceOffset={0}
+      {sources}
+      {citation_anchors}
+      {onOpenSource}
+      {streaming}
+      {onOpenArtifact}
+    />
   {/if}
 </div>

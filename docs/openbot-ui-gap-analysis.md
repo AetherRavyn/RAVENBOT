@@ -223,18 +223,35 @@ This slice parses grounding metadata; it does **not** automatically enable a
 provider's hosted search, invent a search capability, or treat a provider URL
 as proof that the page supports a claim.
 
+### P1 — Explicit hosted search and inline citations — shipped
+
+RAVENBOT now has an explicit-off hosted-search policy per agent and per
+run/task. OpenRouter uses the current `openrouter:web_search` server tool,
+pinned to Exa so the fixed per-request and run-wide caps are enforceable.
+Always-on search routes are rejected because they cannot honor search-off.
+Local search skills are suppressed while hosted search is active. Other
+providers remain visibly unsupported until their current protocol/replay
+adapters exist. Owners control the shared agent default and bundle imports;
+operators may opt a run/task in; viewers cannot start runs at the IPC boundary.
+
+Provider citations now carry bounded inline anchors rendered as accessible
+endpoint buttons in 1:1 chat and office lanes. Anchors resolve only against the
+final validated source list, survive persistence, and are copied into office
+group messages only when the node text is identical. The implementation and
+provider matrix are documented in [HOSTED-SEARCH-SPEC.md](HOSTED-SEARCH-SPEC.md).
+
 ## Next candidate
 
-Provider-hosted search activation and inline citation anchors remain separate,
-explicit opt-in work. They need provider-supported cost/domain controls and
-inline clickable markers wherever a provider's displayed-citation terms require
-them; footer chips alone are not a substitute.
+Release readiness and human/platform acceptance: repackage the current source,
+then exercise live microphone/voice, real IdP SSO/SCIM, external messaging, and
+Wayland/macOS island behavior. Live OpenRouter hosted-search acceptance with
+real credentials is also still required.
 
 ## Verification
 
-- Rust workspace: 1,346 passed, 0 failed, 17 ignored across the current suite.
-- Frontend: 1,195 passed across 176 files.
-- Locale parity: 3,212 keys in each of the twelve dictionaries.
+- Rust workspace: 1,371 passed, 0 failed, 17 ignored across the current suite.
+- Frontend: 1,221 passed across 181 files.
+- Locale parity: 3,223 keys in each of the twelve dictionaries.
 - Visual regression: 6 Playwright snapshots passed on Chromium.
 - `svelte-check`: 0 errors, 0 warnings.
 - Clippy: completed with only the existing Rust 1.100 report-only warnings.

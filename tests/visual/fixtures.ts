@@ -91,6 +91,10 @@ const messages = [
           title: "OWASP brute-force guidance",
         },
       ],
+      citation_anchors: [
+        { source_index: 0, start: 18, end: 33 },
+        { source_index: 1, start: 71, end: 84 },
+      ],
     },
     attachments: [],
     reactions: [],
@@ -131,6 +135,10 @@ const officeMessages = [
           url: "https://docs.example.com/releases/rollback#verification",
           title: "Duplicate citation",
         },
+      ],
+      citation_anchors: [
+        { source_index: 1, start: 49, end: 62 },
+        { source_index: 0, start: 79, end: 87 },
       ],
     },
     attachments: [],

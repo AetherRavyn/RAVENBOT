@@ -43,6 +43,7 @@ fn user_task_fingerprint(
     instruction: &str,
     expected_result: &str,
     resources: &[String],
+    hosted_web_search: bool,
 ) -> String {
     let request = json!({
         "target_bot_id": target_bot_id,
@@ -50,6 +51,7 @@ fn user_task_fingerprint(
         "instruction": instruction,
         "expected_result": expected_result,
         "resources": resources,
+        "hosted_web_search": hosted_web_search,
     });
     format!("{:x}", Sha256::digest(request.to_string().as_bytes()))
 }
@@ -87,11 +89,13 @@ pub(crate) async fn create_user_task(
     instruction: &str,
     expected_result: &str,
     resources: &[String],
+    hosted_web_search: Option<bool>,
 ) -> Result<AgentTask, String> {
     let target = ravenbot_db::queries::BotQueries::get(db.pool(), target_bot_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "The target agent no longer exists.".to_string())?;
+    let hosted_web_search = hosted_web_search.unwrap_or(target.config.hosted_web_search);
     let title = ravenbot_core::agent_task::validate_task_title(title)?;
     let instruction = ravenbot_core::agent_task::validate_task_instruction(instruction)?;
     let expected_result = ravenbot_core::agent_task::validate_expected_result(expected_result)?;
@@ -102,6 +106,7 @@ pub(crate) async fn create_user_task(
         &instruction,
         &expected_result,
         &resources,
+        hosted_web_search,
     );
     if let Some(existing) = AgentTaskQueries::get(db.pool(), task_id).await? {
         return idempotent_task_response(existing, actor, target_bot_id, &fingerprint);
@@ -184,6 +189,7 @@ pub(crate) async fn create_user_task(
             depth: 0,
             auto_allow: false,
             approval_policy: Some("review"),
+            hosted_web_search: Some(hosted_web_search),
             request_fingerprint: Some(&fingerprint),
             not_before: Some(not_before),
         },
@@ -326,6 +332,7 @@ async fn run_claimed_task(
         .ok_or_else(|| "The task thread no longer exists.".to_string())?;
 
     let mut run = Run::new(target.id, thread.id);
+    run.hosted_web_search = task.hosted_web_search;
     ravenbot_db::queries::RunQueries::insert(db.pool(), &run)
         .await
         .map_err(|error| error.to_string())?;
@@ -552,9 +559,13 @@ mod tests {
             usage: Usage {
                 input_tokens: 5,
                 output_tokens: 5,
+
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
             },
             reasoning: None,
             sources: Vec::new(),
+            citation_anchors: Vec::new(),
         }
     }
 
@@ -567,7 +578,8 @@ mod tests {
     #[tokio::test]
     async fn user_started_task_survives_reopen_and_immediate_soft_undo() {
         let (db, path) = temp_db().await;
-        let target = Bot::new("Target", "runs tasks");
+        let mut target = Bot::new("Target", "runs tasks");
+        target.config.hosted_web_search = false;
         ravenbot_db::queries::BotQueries::insert(db.pool(), &target)
             .await
             .unwrap();
@@ -587,10 +599,12 @@ mod tests {
             "Read the migration and report rollback risks.",
             "A verdict with exact failing statements.",
             &[],
+            Some(true),
         )
         .await
         .unwrap();
         assert_eq!(task.owner_bot_id, target.id);
+        assert_eq!(task.hosted_web_search, Some(true));
         assert_eq!(task.target_bot_id, target.id);
         assert_eq!(task.state, AgentTaskState::Queued);
         assert_eq!(task.actor_role.as_deref(), Some("operator"));
@@ -635,6 +649,7 @@ mod tests {
             "Read the migration and report rollback risks.",
             "A verdict with exact failing statements.",
             &[],
+            Some(true),
         )
         .await
         .expect("idempotent retry");
@@ -654,6 +669,7 @@ mod tests {
             "Read the migration and report rollback risks.",
             "A verdict with exact failing statements.",
             &[],
+            None,
         )
         .await
         .expect_err("an idempotency key cannot be reused by another actor");
@@ -667,6 +683,7 @@ mod tests {
             "Read the migration and report rollback risks.",
             "A verdict with exact failing statements.",
             &[],
+            Some(false),
         )
         .await
         .expect_err("editing a draft must conflict with its idempotency key");
@@ -755,6 +772,7 @@ mod tests {
                     "Do the work once.",
                     "One result.",
                     &[],
+                    None,
                 )
                 .await
             }));
@@ -808,6 +826,7 @@ mod tests {
             "Do the work.",
             "A result.",
             &[],
+            None,
         )
         .await
         .expect_err("insert must fail");
@@ -846,6 +865,7 @@ mod tests {
             "Do the work.",
             "",
             &resources,
+            None,
         )
         .await
         .expect_err("17 total resources must fail before writing");
@@ -875,6 +895,7 @@ mod tests {
             "Do the work.",
             "",
             &resources,
+            None,
         )
         .await
         .expect("16 total resources are valid");
@@ -921,6 +942,7 @@ mod tests {
                 depth: 1,
                 auto_allow: true,
                 approval_policy: Some("allow_all"),
+                hosted_web_search: None,
                 request_fingerprint: None,
                 not_before: None,
             },

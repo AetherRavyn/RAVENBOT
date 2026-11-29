@@ -2,9 +2,9 @@
 //!
 //! The Tauri IPC surface is large, so this gate is fail-closed: an owner may
 //! invoke anything, an operator may invoke an explicit run/message allowlist
-//! plus read-only commands, and a viewer may invoke only read-only commands.
-//! A command not listed for the role is denied even if the UI forgot to hide
-//! its button.
+//! plus read-only commands, and a viewer may invoke read-only commands plus
+//! argument-checked deny/cancel paths. A command not listed for the role is
+//! denied even if the UI forgot to hide its button.
 
 /// Explicitly safe for a viewer even though it does not match a read prefix.
 const VIEWER_EXTRA: &[&str] = &[
@@ -17,6 +17,9 @@ const VIEWER_EXTRA: &[&str] = &[
     "computer_capabilities",
     "default_workspace_for",
     "summarize_workspace",
+    // The backend permits only denial or bare cancellation for these commands.
+    "decide_approval",
+    "answer_question",
 ];
 
 /// Read-shaped commands that still expose credentials or administrative state.
@@ -56,6 +59,25 @@ const OPERATOR_EXTRA: &[&str] = &[
     "regenerate_message",
     "edit_and_resend",
     "execute_graph",
+    "duplicate_bot",
+    "start_thread_goal",
+    "resume_thread_goal",
+    "update_office_goal",
+    "resume_office_goal",
+    "reopen_office_goal",
+    "set_office_autonomy",
+    "set_office_queue_paused",
+    "retry_work_item",
+    "unblock_work_item",
+    "request_work_changes",
+    "approve_work_review",
+    "save_workflow",
+    "set_workflow_schedule",
+    "mark_workflow_schedule_error",
+    "claim_due_workflow",
+    "enable_workflow_webhook",
+    "begin_workflow_run",
+    "finish_workflow_run",
     "send_to_chatroom",
     "post_channel_message",
     "create_channel_task",
@@ -237,6 +259,46 @@ mod tests {
         }
         for role in ["owner", "operator", "viewer"] {
             assert!(role_allows(role, "list_agent_tasks"), "{role}");
+        }
+    }
+
+    #[test]
+    fn hosted_search_run_and_config_commands_match_the_operator_boundary() {
+        for command in [
+            "duplicate_bot",
+            "start_thread_goal",
+            "resume_thread_goal",
+            "update_office_goal",
+            "resume_office_goal",
+            "reopen_office_goal",
+            "set_office_autonomy",
+            "set_office_queue_paused",
+            "retry_work_item",
+            "unblock_work_item",
+            "request_work_changes",
+            "approve_work_review",
+            "save_workflow",
+            "set_workflow_schedule",
+            "mark_workflow_schedule_error",
+            "claim_due_workflow",
+            "enable_workflow_webhook",
+            "begin_workflow_run",
+            "finish_workflow_run",
+        ] {
+            assert!(role_allows("owner", command), "{command}");
+            assert!(role_allows("operator", command), "{command}");
+            assert!(!role_allows("viewer", command), "{command}");
+            assert!(!role_allows("unknown", command), "{command}");
+        }
+    }
+
+    #[test]
+    fn viewers_can_reach_argument_checked_deny_and_cancel_paths() {
+        for command in ["decide_approval", "answer_question"] {
+            assert!(role_allows("owner", command), "{command}");
+            assert!(role_allows("operator", command), "{command}");
+            assert!(role_allows("viewer", command), "{command}");
+            assert!(!role_allows("unknown", command), "{command}");
         }
     }
 

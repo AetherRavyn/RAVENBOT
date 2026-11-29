@@ -98,6 +98,7 @@ pub enum StreamEvent {
         thread_id: Uuid,
         bot_id: Uuid,
         sources: Vec<ravenbot_core::Source>,
+        citation_anchors: Vec<ravenbot_core::CitationAnchor>,
     },
     /// A tool produced an image (e.g. a screenshot) — render inline live.
     Image {
@@ -358,6 +359,7 @@ pub enum RuntimeError {
     Paused {
         reason: String,
         sources: ravenbot_core::SourceAccumulator,
+        hosted_search_uses_remaining: u32,
     },
     /// The provider stream ended without its terminal signal. The partial text
     /// and complete citations are preserved and the run is finalized as
@@ -366,6 +368,7 @@ pub enum RuntimeError {
     IncompleteStream {
         partial: String,
         sources: Vec<ravenbot_core::Source>,
+        citation_anchors: Vec<ravenbot_core::CitationAnchor>,
     },
 }
 
@@ -1276,6 +1279,15 @@ fn fold_reasoning(into: &mut String, reasoning: Option<&str>, first: bool) {
 /// office goes. Beyond that the work has changed hands so many times that
 /// whoever started it no longer knows what the answer needs to look like.
 const MAX_DELEGATION_CHAIN: u32 = 3;
+/// Hard run-wide cap for provider-hosted web searches. Each request is further
+/// capped at two server-tool steps by the OpenRouter adapter.
+const MAX_HOSTED_SEARCH_USES: u32 = 4;
+
+fn hosted_search_options(enabled: bool, remaining: u32) -> ravenbot_models::ModelCallOptions {
+    ravenbot_models::ModelCallOptions {
+        hosted_web_search: enabled && remaining > 0,
+    }
+}
 
 /// What a workspace role may do through the agent/routine tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1599,11 +1611,56 @@ impl Runtime {
         on_delta: ravenbot_models::DeltaCallback,
         is_think: bool,
     ) -> Result<(ravenbot_models::ModelResponse, usize), RuntimeError> {
+        self.call_model_with_options(
+            chain,
+            start_idx,
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            on_delta,
+            is_think,
+            &ravenbot_models::ModelCallOptions::default(),
+        )
+        .await
+    }
+
+    /// Call the model with explicit per-call options. Existing utility callers
+    /// use [`Self::call_model`] and therefore remain hosted-search-off.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_model_with_options(
+        &self,
+        chain: &[Arc<dyn ModelProviderTrait>],
+        start_idx: usize,
+        messages: &[ravenbot_models::Message],
+        tools: &[ravenbot_models::ToolDefinition],
+        temperature: f32,
+        max_tokens: u32,
+        on_delta: ravenbot_models::DeltaCallback,
+        is_think: bool,
+        options: &ravenbot_models::ModelCallOptions,
+    ) -> Result<(ravenbot_models::ModelResponse, usize), RuntimeError> {
         const MAX_ATTEMPTS: u32 = 3;
         let mut last_err: Option<String> = None;
+        let mut attempted_supported_provider = false;
         let first = start_idx.min(chain.len().saturating_sub(1));
 
         for (offset, provider) in chain.iter().enumerate().skip(first) {
+            if options.hosted_web_search && !provider.supports_hosted_search() {
+                if attempted_supported_provider {
+                    tracing::warn!(
+                        provider = offset,
+                        "Keeping the original hosted-search provider error instead of returning an ungrounded fallback"
+                    );
+                    break;
+                }
+                last_err = Some(format!(
+                    "{} does not support explicit hosted web search",
+                    provider.provider_type().display_name()
+                ));
+                continue;
+            }
+            attempted_supported_provider = true;
             let key = format!("{:?}", provider.provider_type());
             let mut attempt = 0u32;
 
@@ -1636,7 +1693,15 @@ impl Runtime {
                     }
                 };
                 let result = provider
-                    .complete_stream(messages, tools, temperature, max_tokens, tracked, is_think)
+                    .complete_stream_with_options(
+                        messages,
+                        tools,
+                        temperature,
+                        max_tokens,
+                        tracked,
+                        is_think,
+                        options,
+                    )
                     .await;
                 drop(permit);
 
@@ -1645,10 +1710,18 @@ impl Runtime {
                         self.provider_governor.record_success(&key);
                         return Ok((resp, offset));
                     }
-                    Err(ravenbot_models::ModelError::IncompleteStream { partial, sources }) => {
+                    Err(ravenbot_models::ModelError::IncompleteStream {
+                        partial,
+                        sources,
+                        citation_anchors,
+                    }) => {
                         // Never retry or fall back after a partial answer was
                         // streamed: that would duplicate text the user saw.
-                        return Err(RuntimeError::IncompleteStream { partial, sources });
+                        return Err(RuntimeError::IncompleteStream {
+                            partial,
+                            sources,
+                            citation_anchors,
+                        });
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -1710,6 +1783,57 @@ impl Runtime {
         Err(RuntimeError::Model(last_err.unwrap_or_else(|| {
             "no model provider available".to_string()
         })))
+    }
+
+    /// Record provider-reported hosted-search usage/cost once and return the
+    /// conservative number of search uses consumed against the run-wide cap.
+    async fn account_hosted_search_usage(
+        &self,
+        run: &mut Run,
+        usage: &ravenbot_models::Usage,
+        search_requested: bool,
+    ) -> u32 {
+        let consumed = if usage.hosted_search_requests > 0 {
+            usage.hosted_search_requests
+        } else if search_requested {
+            2
+        } else {
+            0
+        };
+        if let Some(cost) = usage
+            .hosted_search_cost
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        {
+            run.add_tool_usage(cost);
+            let _ = self.budget_manager.record_usage(run.bot_id, 0, cost).await;
+        }
+        consumed
+    }
+
+    /// Account a response and durably checkpoint the reduced search allowance
+    /// before any client tool can run. A crash during tool execution must never
+    /// restore the previous round's larger allowance on resume.
+    #[allow(clippy::too_many_arguments)]
+    async fn account_and_checkpoint_hosted_search_usage(
+        &self,
+        run: &mut Run,
+        model_messages: &[ravenbot_models::Message],
+        rounds: u32,
+        sources: &ravenbot_core::SourceAccumulator,
+        usage: &ravenbot_models::Usage,
+        search_requested: bool,
+        remaining: u32,
+    ) -> Result<u32, RuntimeError> {
+        let consumed = self
+            .account_hosted_search_usage(run, usage, search_requested)
+            .await;
+        let remaining = remaining.saturating_sub(consumed);
+        if consumed == 0 {
+            return Ok(remaining);
+        }
+        run.checkpoint(checkpoint_state(model_messages, rounds, sources, remaining));
+        ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
+        Ok(remaining)
     }
 
     /// Run a single-shot text completion as a specific bot (no tools). Public
@@ -1948,6 +2072,7 @@ impl Runtime {
 
         let fast_max_tokens = bot.config.max_tokens.unwrap_or(4096).min(256);
         let mut fast_sources = ravenbot_core::SourceAccumulator::default();
+        let mut fast_citation_anchors: Vec<ravenbot_core::CitationAnchor> = Vec::new();
         let (response, _) = {
             let _model_progress = self.progress_lease(run.id, "model", None);
             self.call_model(
@@ -1981,8 +2106,14 @@ impl Runtime {
             tracing::warn!("Empty lightweight conversational response; using full agent loop");
             return Ok(false);
         }
-        self.collect_response_sources(bot.id, run.thread_id, &mut fast_sources, &response);
-        let content = response.content.unwrap_or_default();
+        self.collect_response_sources(
+            bot.id,
+            run.thread_id,
+            &mut fast_sources,
+            &mut fast_citation_anchors,
+            &response,
+        );
+        let content = response.content.clone().unwrap_or_default();
 
         let (input_price, output_price) = Self::model_pricing(bot);
         let cost = response.usage.cost(input_price, output_price);
@@ -2006,12 +2137,19 @@ impl Runtime {
             Some(reasoning) if !content.contains("<think>") => {
                 format!("<think>\n{}\n</think>\n\n{}", reasoning.trim(), content)
             }
-            _ => content,
+            _ => content.clone(),
         };
-        let mut assistant_msg = ravenbot_core::Message::assistant_with_sources(
+        let citation_anchors = if final_content == content {
+            fast_citation_anchors
+        } else {
+            Vec::new()
+        };
+        let mut assistant_msg = ravenbot_core::Message::assistant_with_citations(
             run.thread_id,
             final_content,
+            "",
             fast_sources.snapshot(),
+            citation_anchors,
         );
         assistant_msg.context_used_tokens = Some(estimate_messages_tokens(&model_messages));
         assistant_msg.context_window_tokens = Some(context_window_for(&bot.config.model_id));
@@ -2341,21 +2479,33 @@ impl Runtime {
     }
 
     /// Merge native provider citations into the run-wide, provider-first
-    /// accumulator and publish the complete snapshot only when it changed.
+    /// accumulator, remap this response's inline anchors to the final snapshot,
+    /// and publish the complete snapshot for every model response. Re-publishing
+    /// unchanged anchors is required after a live `Clear`, which resets the
+    /// renderer's inline markers for the new answer.
     fn collect_response_sources(
         &self,
         bot_id: Uuid,
         thread_id: Uuid,
         accumulator: &mut ravenbot_core::SourceAccumulator,
+        response_anchors: &mut Vec<ravenbot_core::CitationAnchor>,
         response: &ravenbot_models::ModelResponse,
     ) {
-        if accumulator.extend_provider(response.sources.iter().cloned()) {
-            self.emit(StreamEvent::Sources {
-                thread_id,
-                bot_id,
-                sources: accumulator.snapshot(),
-            });
-        }
+        accumulator.extend_provider(response.sources.iter().cloned());
+        let sources = accumulator.snapshot();
+        let anchors = remap_response_anchors(
+            &response.citation_anchors,
+            &response.sources,
+            &sources,
+            response.content.as_deref().unwrap_or_default(),
+        );
+        *response_anchors = anchors;
+        self.emit(StreamEvent::Sources {
+            thread_id,
+            bot_id,
+            sources,
+            citation_anchors: response_anchors.clone(),
+        });
     }
 
     /// Get the provider manager
@@ -2766,6 +2916,7 @@ impl Runtime {
             return ravenbot_skills::SkillResult::failure(e.to_string());
         }
         let mut child_run = Run::new(target.id, thread.id);
+        child_run.hosted_web_search = parent_run.hosted_web_search;
         if let Err(e) = ravenbot_db::queries::RunQueries::insert(self.db.pool(), &child_run).await {
             return ravenbot_skills::SkillResult::failure(e.to_string());
         }
@@ -3448,6 +3599,7 @@ impl Runtime {
                 return Err(RuntimeError::Paused {
                     reason: "Run paused while waiting on budget approval".to_string(),
                     sources: ravenbot_core::SourceAccumulator::default(),
+                    hosted_search_uses_remaining: 0,
                 });
             }
             match ravenbot_db::queries::QuestionQueries::get(self.db.pool(), req.id).await {
@@ -3644,6 +3796,7 @@ impl Runtime {
                 return Err(RuntimeError::Paused {
                     reason: "Run paused while waiting on approval".to_string(),
                     sources: ravenbot_core::SourceAccumulator::default(),
+                    hosted_search_uses_remaining: 0,
                 });
             }
             let current = ravenbot_db::queries::ApprovalQueries::get(self.db.pool(), req.id)
@@ -5224,6 +5377,7 @@ impl Runtime {
                 depth: depth + 1,
                 auto_allow: self.auto_allow_for(run.id),
                 approval_policy,
+                hosted_web_search: run.hosted_web_search.or(Some(bot.config.hosted_web_search)),
                 request_fingerprint: None,
                 not_before: None,
             },
@@ -6605,11 +6759,16 @@ impl Runtime {
         // for up to ten minutes. A pause request must not have to wait for that
         // timeout, so the wait loops return `Paused` and the run is parked here
         // with the same checkpoint/resume path as a tool-round pause.
-        if let Err(RuntimeError::Paused { reason, sources }) = &result {
+        if let Err(RuntimeError::Paused {
+            reason,
+            sources,
+            hosted_search_uses_remaining,
+        }) = &result
+        {
             // Human-card waits return before the normal tool-round checkpoint.
             // Merge their citation snapshot without discarding the in-flight
             // model/tool messages already stored there.
-            preserve_paused_checkpoint(run, sources);
+            preserve_paused_checkpoint(run, sources, *hosted_search_uses_remaining);
             if let Err(error) = self.park_run_paused(run).await {
                 tracing::warn!(run_id = %run.id, %error, "could not persist a paused run");
             }
@@ -6631,15 +6790,18 @@ impl Runtime {
                     RuntimeError::Cancelled(reason) => ravenbot_core::RunOutcome::Cancelled {
                         reason: Some(reason.clone()),
                     },
-                    RuntimeError::IncompleteStream { partial, sources }
-                        if !partial.trim().is_empty() || !sources.is_empty() =>
-                    {
+                    RuntimeError::IncompleteStream {
+                        partial,
+                        sources,
+                        citation_anchors,
+                    } if !partial.trim().is_empty() || !sources.is_empty() => {
                         recovered_incomplete = true;
                         if !sources.is_empty() {
                             self.emit(StreamEvent::Sources {
                                 thread_id: run.thread_id,
                                 bot_id: run.bot_id,
                                 sources: sources.clone(),
+                                citation_anchors: citation_anchors.clone(),
                             });
                         }
                         let note = if partial.trim().is_empty() {
@@ -6650,10 +6812,12 @@ impl Runtime {
                                 partial.trim_end()
                             )
                         };
-                        let saved = ravenbot_core::Message::assistant_with_sources(
+                        let saved = ravenbot_core::Message::assistant_with_citations(
                             run.thread_id,
                             note,
+                            "",
                             sources.clone(),
+                            citation_anchors.clone(),
                         );
                         if let Err(persist) =
                             ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &saved)
@@ -6773,10 +6937,36 @@ impl Runtime {
             .await?
             .ok_or_else(|| RuntimeError::TaskFailed("Bot not found".to_string()))?;
         let (input_price, output_price) = Self::model_pricing(&bot);
+        // Resolve and persist the search choice before the first model call so
+        // bot-setting edits cannot change a queued, paused, or resumed run.
+        let hosted_web_search = match run.hosted_web_search {
+            Some(enabled) => enabled,
+            None => {
+                let enabled = bot.config.hosted_web_search;
+                run.hosted_web_search = Some(enabled);
+                ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
+                enabled
+            }
+        };
+        let mut hosted_search_uses_remaining = if hosted_web_search {
+            MAX_HOSTED_SEARCH_USES
+        } else {
+            0
+        };
         // Citations are restored before any pause-capable budget or approval
         // wait so every paused exit can attach the complete evidence snapshot.
         let mut run_sources = ravenbot_core::SourceAccumulator::default();
+        let mut response_citation_anchors: Vec<ravenbot_core::CitationAnchor> = Vec::new();
         if run.state == ravenbot_core::RunState::Paused {
+            // A resumed run must not receive a fresh search allowance. Legacy or
+            // incomplete checkpoints fail closed to zero hosted-search uses.
+            hosted_search_uses_remaining = run
+                .checkpoint
+                .as_ref()
+                .and_then(|cp| cp.state_data.get("hosted_search_uses_remaining"))
+                .and_then(|value| value.as_u64())
+                .map(|remaining| remaining.min(MAX_HOSTED_SEARCH_USES as u64) as u32)
+                .unwrap_or(0);
             if let Some(sources) = run
                 .checkpoint
                 .as_ref()
@@ -6796,7 +6986,9 @@ impl Runtime {
         let mut budget_override = false;
         self.ensure_model_budget(run, &bot, &mut budget_override)
             .await
-            .map_err(|error| preserve_paused_sources(error, &run_sources))?;
+            .map_err(|error| {
+                preserve_paused_sources(error, &run_sources, hosted_search_uses_remaining)
+            })?;
 
         // Resolve the project folders this run works in (all file/shell work
         // is confined to them; a default folder is auto-created when unset).
@@ -6829,7 +7021,8 @@ impl Runtime {
 
         // Small-talk responses should not pay for tool assembly, memory lookup,
         // plugin/MCP warming, or agent orchestration before the first token.
-        if is_simple_conversational_turn(&bot.name, last_user_message, &messages)
+        if !hosted_web_search
+            && is_simple_conversational_turn(&bot.name, last_user_message, &messages)
             && self
                 .execute_simple_conversational_turn(run, &bot, &messages, last_user_message)
                 .await?
@@ -6859,6 +7052,15 @@ impl Runtime {
         // Build the provider chain (honoring the bot's configured model id and
         // optional fallback provider), or the injected override (tests/dev).
         let providers: Vec<Arc<dyn ModelProviderTrait>> = self.provider_chain(&bot).await?;
+        if hosted_web_search
+            && !providers
+                .iter()
+                .any(|provider| provider.supports_hosted_search())
+        {
+            return Err(RuntimeError::TaskFailed(
+                "Hosted web search is not supported by the configured provider. Use OpenRouter or turn hosted search off.".to_string(),
+            ));
+        }
         let mut active_provider: usize = 0;
 
         // Assemble tools with strict priority:
@@ -7413,6 +7615,12 @@ impl Runtime {
         // accidentally send an edit to a server rooted somewhere else.
         reserve_builtin_tool_names(&mut assembled_skills, &self.skill_registry);
 
+        // Hosted search is a provider-side capability. Suppress the local search
+        // skills so one request cannot accidentally invoke both paid paths.
+        if hosted_web_search {
+            assembled_skills.retain(|skill| !matches!(skill.id(), "web_search" | "tavily_search"));
+        }
+
         // Separate tool skills from workflow skills.
         // Workflow skills (prompt-based) are injected into the system prompt
         // and do NOT count toward the tool cap.
@@ -7834,6 +8042,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                     thread_id: run.thread_id,
                     bot_id: bot.id,
                     sources: run_sources.snapshot(),
+                    citation_anchors: Vec::new(),
                 });
             }
             let restored = run
@@ -7976,9 +8185,11 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
         let mut run_tools: Vec<ravenbot_core::ToolTrace> = Vec::new();
 
         let initial_model_started = turn_started.elapsed().as_millis() as u64;
+        let options = hosted_search_options(hosted_web_search, hosted_search_uses_remaining);
+        let search_requested = options.hosted_web_search;
         let (mut response, idx) = {
             let _model_progress = self.progress_lease(run.id, "model", None);
-            self.call_model(
+            self.call_model_with_options(
                 &providers,
                 active_provider,
                 &model_messages,
@@ -7987,11 +8198,29 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 max_tokens,
                 on_delta.clone(),
                 is_think,
+                &options,
             )
             .await
             .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
         };
-        self.collect_response_sources(bot.id, run.thread_id, &mut run_sources, &response);
+        hosted_search_uses_remaining = self
+            .account_and_checkpoint_hosted_search_usage(
+                run,
+                &model_messages,
+                resumed_rounds,
+                &run_sources,
+                &response.usage,
+                search_requested,
+                hosted_search_uses_remaining,
+            )
+            .await?;
+        self.collect_response_sources(
+            bot.id,
+            run.thread_id,
+            &mut run_sources,
+            &mut response_citation_anchors,
+            &response,
+        );
         self.touch_run_progress(run.id, "thinking", None).await;
         push_trace_span(
             &mut run_spans,
@@ -8068,6 +8297,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         &model_messages,
                         resumed_rounds,
                         &run_sources,
+                        hosted_search_uses_remaining,
                     ));
                 }
                 self.park_run_paused(run).await?;
@@ -8117,9 +8347,12 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         bot_id: bot.id,
                         thread_id: run.thread_id,
                     });
+                    let options =
+                        hosted_search_options(hosted_web_search, hosted_search_uses_remaining);
+                    let search_requested = options.hosted_web_search;
                     let (next_response, idx) = {
                         let _model_progress = self.progress_lease(run.id, "model", None);
-                        self.call_model(
+                        self.call_model_with_options(
                             &providers,
                             active_provider,
                             &model_messages,
@@ -8128,14 +8361,30 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                             bot.config.max_tokens.unwrap_or(4096),
                             on_delta.clone(),
                             is_think,
+                            &options,
                         )
                         .await
                         .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
                     };
+                    hosted_search_uses_remaining = self
+                        .account_and_checkpoint_hosted_search_usage(
+                            run,
+                            &model_messages,
+                            resumed_rounds
+                                + total_tool_rounds
+                                    .saturating_sub(max_tool_rounds)
+                                    .saturating_sub(1),
+                            &run_sources,
+                            &next_response.usage,
+                            search_requested,
+                            hosted_search_uses_remaining,
+                        )
+                        .await?;
                     self.collect_response_sources(
                         bot.id,
                         run.thread_id,
                         &mut run_sources,
+                        &mut response_citation_anchors,
                         &next_response,
                     );
                     self.touch_run_progress(run.id, "thinking", None).await;
@@ -8212,9 +8461,12 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                             &bot.config.model_id,
                         )
                         .await;
+                        let options =
+                            hosted_search_options(hosted_web_search, hosted_search_uses_remaining);
+                        let search_requested = options.hosted_web_search;
                         let (final_response, _) = {
                             let _model_progress = self.progress_lease(run.id, "model", None);
-                            self.call_model(
+                            self.call_model_with_options(
                                 &providers,
                                 active_provider,
                                 &model_messages,
@@ -8223,14 +8475,30 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                                 bot.config.max_tokens.unwrap_or(4096),
                                 on_delta.clone(),
                                 is_think,
+                                &options,
                             )
                             .await
                             .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
                         };
+                        hosted_search_uses_remaining = self
+                            .account_and_checkpoint_hosted_search_usage(
+                                run,
+                                &model_messages,
+                                resumed_rounds
+                                    + total_tool_rounds
+                                        .saturating_sub(max_tool_rounds)
+                                        .saturating_sub(1),
+                                &run_sources,
+                                &final_response.usage,
+                                search_requested,
+                                hosted_search_uses_remaining,
+                            )
+                            .await?;
                         self.collect_response_sources(
                             bot.id,
                             run.thread_id,
                             &mut run_sources,
+                            &mut response_citation_anchors,
                             &final_response,
                         );
                         self.touch_run_progress(run.id, "thinking", None).await;
@@ -8381,8 +8649,13 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                             tool_risk,
                         )
                         .await
-                        .map_err(|error| preserve_paused_sources(error, &run_sources))
-                    {
+                        .map_err(|error| {
+                            preserve_paused_sources(
+                                error,
+                                &run_sources,
+                                hosted_search_uses_remaining,
+                            )
+                        }) {
                         Ok(allowed) => decisions.push(allowed),
                         Err(e) => return Err(e),
                     }
@@ -8590,6 +8863,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                             thread_id: run.thread_id,
                             bot_id: bot.id,
                             sources: run_sources.snapshot(),
+                            citation_anchors: response_citation_anchors.clone(),
                         });
                     }
                 }
@@ -8643,6 +8917,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 &model_messages,
                 resumed_rounds + rounds_used,
                 &run_sources,
+                hosted_search_uses_remaining,
             ));
             let _ = ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await;
             self.touch_run_progress(run.id, "checkpoint", None).await;
@@ -8729,11 +9004,15 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             }
             self.ensure_model_budget(run, &bot, &mut budget_override)
                 .await
-                .map_err(|error| preserve_paused_sources(error, &run_sources))?;
+                .map_err(|error| {
+                    preserve_paused_sources(error, &run_sources, hosted_search_uses_remaining)
+                })?;
             let round_started = turn_started.elapsed().as_millis() as u64;
+            let options = hosted_search_options(hosted_web_search, hosted_search_uses_remaining);
+            let search_requested = options.hosted_web_search;
             let (next_response, idx) = {
                 let _model_progress = self.progress_lease(run.id, "model", None);
-                self.call_model(
+                self.call_model_with_options(
                     &providers,
                     active_provider,
                     &model_messages,
@@ -8742,11 +9021,32 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                     bot.config.max_tokens.unwrap_or(4096),
                     on_delta.clone(),
                     is_think,
+                    &options,
                 )
                 .await
                 .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))?
             };
-            self.collect_response_sources(bot.id, run.thread_id, &mut run_sources, &next_response);
+            hosted_search_uses_remaining = self
+                .account_and_checkpoint_hosted_search_usage(
+                    run,
+                    &model_messages,
+                    resumed_rounds
+                        + total_tool_rounds
+                            .saturating_sub(max_tool_rounds)
+                            .saturating_sub(1),
+                    &run_sources,
+                    &next_response.usage,
+                    search_requested,
+                    hosted_search_uses_remaining,
+                )
+                .await?;
+            self.collect_response_sources(
+                bot.id,
+                run.thread_id,
+                &mut run_sources,
+                &mut response_citation_anchors,
+                &next_response,
+            );
             self.touch_run_progress(run.id, "thinking", None).await;
             push_trace_span(
                 &mut run_spans,
@@ -8817,11 +9117,15 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             model_ids.push(None);
             self.ensure_model_budget(run, &bot, &mut budget_override)
                 .await
-                .map_err(|error| preserve_paused_sources(error, &run_sources))?;
+                .map_err(|error| {
+                    preserve_paused_sources(error, &run_sources, hosted_search_uses_remaining)
+                })?;
             let final_started = turn_started.elapsed().as_millis() as u64;
+            let options = hosted_search_options(hosted_web_search, hosted_search_uses_remaining);
+            let search_requested = options.hosted_web_search;
             let final_call = {
                 let _model_progress = self.progress_lease(run.id, "model", None);
-                self.call_model(
+                self.call_model_with_options(
                     &providers,
                     active_provider,
                     &model_messages,
@@ -8830,6 +9134,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                     max_tokens,
                     on_delta.clone(),
                     is_think,
+                    &options,
                 )
                 .await
                 .map_err(|error| preserve_incomplete_sources(error, &mut run_sources))
@@ -8845,10 +9150,22 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         false,
                         None,
                     );
+                    let _ = self
+                        .account_and_checkpoint_hosted_search_usage(
+                            run,
+                            &model_messages,
+                            resumed_rounds + total_tool_rounds.saturating_sub(max_tool_rounds),
+                            &run_sources,
+                            &next_response.usage,
+                            search_requested,
+                            hosted_search_uses_remaining,
+                        )
+                        .await?;
                     self.collect_response_sources(
                         bot.id,
                         run.thread_id,
                         &mut run_sources,
+                        &mut response_citation_anchors,
                         &next_response,
                     );
                     response = next_response;
@@ -8908,6 +9225,7 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             if answer_empty {
                 let rounds = total_tool_rounds.saturating_sub(max_tool_rounds);
                 response.content = Some(tool_rounds_report(rounds, &run_tools, hit_tool_limit));
+                response_citation_anchors.clear();
                 used_fallback_report = true;
             }
         }
@@ -8950,11 +9268,17 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 (true, None) => None,
                 (false, _) => Some(run_reasoning),
             };
-            let mut assistant_msg = ravenbot_core::Message::assistant_with_reasoning(
+            let citation_anchors = if clean_text == content {
+                response_citation_anchors
+            } else {
+                Vec::new()
+            };
+            let mut assistant_msg = ravenbot_core::Message::assistant_with_citations(
                 run.thread_id,
                 clean_text,
                 reasoning.unwrap_or_default(),
                 run_sources.snapshot(),
+                citation_anchors,
             );
             if has_images {
                 assistant_msg.attachments = run_images;
@@ -9069,13 +9393,46 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
     }
 }
 
+/// Remap response-local anchor indexes onto the run-wide source snapshot.
+fn remap_response_anchors(
+    anchors: &[ravenbot_core::CitationAnchor],
+    response_sources: &[ravenbot_core::Source],
+    final_sources: &[ravenbot_core::Source],
+    text: &str,
+) -> Vec<ravenbot_core::CitationAnchor> {
+    let remapped = anchors.iter().filter_map(|anchor| {
+        let source = response_sources.get(anchor.source_index as usize)?;
+        let source_index = final_sources
+            .iter()
+            .position(|candidate| candidate.dedupe_key() == source.dedupe_key())?
+            as u32;
+        ravenbot_core::CitationAnchor::sanitized(
+            source_index,
+            anchor.start,
+            anchor.end,
+            text,
+            final_sources.len(),
+        )
+    });
+    ravenbot_core::normalize_citation_anchors(text, final_sources, remapped)
+}
+
 /// Merge a human-card pause's citations without discarding the in-flight
 /// model/tool messages already stored in the resume checkpoint.
-fn preserve_paused_checkpoint(run: &mut Run, sources: &ravenbot_core::SourceAccumulator) {
+fn preserve_paused_checkpoint(
+    run: &mut Run,
+    sources: &ravenbot_core::SourceAccumulator,
+    hosted_search_uses_remaining: u32,
+) {
     if let Some(checkpoint) = run.checkpoint.as_mut() {
         checkpoint.state_data["sources"] = serde_json::json!(sources);
+        checkpoint.state_data["hosted_search_uses_remaining"] =
+            serde_json::json!(hosted_search_uses_remaining);
     } else {
-        run.checkpoint(serde_json::json!({ "sources": sources }));
+        run.checkpoint(serde_json::json!({
+            "sources": sources,
+            "hosted_search_uses_remaining": hosted_search_uses_remaining,
+        }));
     }
 }
 
@@ -9084,11 +9441,13 @@ fn preserve_paused_checkpoint(run: &mut Run, sources: &ravenbot_core::SourceAccu
 fn preserve_paused_sources(
     error: RuntimeError,
     sources: &ravenbot_core::SourceAccumulator,
+    hosted_search_uses_remaining: u32,
 ) -> RuntimeError {
     match error {
         RuntimeError::Paused { reason, .. } => RuntimeError::Paused {
             reason,
             sources: sources.clone(),
+            hosted_search_uses_remaining,
         },
         other => other,
     }
@@ -9101,11 +9460,19 @@ fn preserve_incomplete_sources(
     accumulator: &mut ravenbot_core::SourceAccumulator,
 ) -> RuntimeError {
     match error {
-        RuntimeError::IncompleteStream { partial, sources } => {
-            accumulator.extend_provider(sources);
+        RuntimeError::IncompleteStream {
+            partial,
+            sources,
+            citation_anchors,
+        } => {
+            accumulator.extend_provider(sources.iter().cloned());
+            let merged_sources = accumulator.snapshot();
+            let citation_anchors =
+                remap_response_anchors(&citation_anchors, &sources, &merged_sources, &partial);
             RuntimeError::IncompleteStream {
                 partial,
-                sources: accumulator.snapshot(),
+                sources: merged_sources,
+                citation_anchors,
             }
         }
         other => other,
@@ -9388,11 +9755,13 @@ fn checkpoint_state(
     model_messages: &[Message],
     rounds: u32,
     sources: &ravenbot_core::SourceAccumulator,
+    hosted_search_uses_remaining: u32,
 ) -> serde_json::Value {
     let mut value = serde_json::json!({
         "model_messages": model_messages,
         "rounds": rounds,
         "sources": sources,
+        "hosted_search_uses_remaining": hosted_search_uses_remaining,
     });
     externalize_checkpoint_images(&mut value);
     value
@@ -10547,11 +10916,12 @@ mod source_tests {
             )
             .unwrap(),
         );
-        let checkpoint = checkpoint_state(&[], 2, &sources);
+        let checkpoint = checkpoint_state(&[], 2, &sources, 2);
         let restored: ravenbot_core::SourceAccumulator =
             serde_json::from_value(checkpoint["sources"].clone()).unwrap();
         assert_eq!(restored.snapshot(), sources.snapshot());
         assert_eq!(restored.snapshot()[0].provider.as_deref(), Some("openai"));
+        assert_eq!(checkpoint["hosted_search_uses_remaining"], 2);
     }
 
     #[test]
@@ -10572,10 +10942,11 @@ mod source_tests {
             )
             .unwrap(),
         );
-        preserve_paused_checkpoint(&mut run, &sources);
+        preserve_paused_checkpoint(&mut run, &sources, 2);
         let checkpoint = run.checkpoint.unwrap();
         assert_eq!(checkpoint.state_data["rounds"], 2);
         assert!(checkpoint.state_data["model_messages"].is_array());
+        assert_eq!(checkpoint.state_data["hosted_search_uses_remaining"], 2);
         let restored: ravenbot_core::SourceAccumulator =
             serde_json::from_value(checkpoint.state_data["sources"].clone()).unwrap();
         assert_eq!(restored.snapshot(), sources.snapshot());
@@ -10598,12 +10969,14 @@ mod source_tests {
                     Some("openai"),
                 )
                 .unwrap()],
+                citation_anchors: Vec::new(),
             },
             &mut sources,
         );
         let RuntimeError::IncompleteStream {
             partial,
             sources: merged,
+            citation_anchors,
         } = error
         else {
             panic!("expected incomplete stream");
@@ -10612,6 +10985,7 @@ mod source_tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].provider.as_deref(), Some("openai"));
         assert_eq!(merged[1].url, "https://example.com/tool");
+        assert!(citation_anchors.is_empty());
     }
 
     #[test]
@@ -10953,9 +11327,14 @@ mod integration_tests {
                 usage: ravenbot_models::Usage {
                     input_tokens: 10,
                     output_tokens: 8,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -12563,9 +12942,14 @@ mod e2e_tests {
                     usage: Usage {
                         input_tokens: 12,
                         output_tokens: 8,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: Some("The user wants me to remember rust facts.".to_string()),
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             } else {
                 on_delta(StreamChunk::Reasoning("Checked the saved memory."));
@@ -12577,9 +12961,14 @@ mod e2e_tests {
                     usage: Usage {
                         input_tokens: 30,
                         output_tokens: 10,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: Some("Checked the saved memory.".to_string()),
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             }
         }
@@ -12608,9 +12997,13 @@ mod e2e_tests {
             usage: Usage {
                 input_tokens: 20,
                 output_tokens: 10,
+
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
             },
             reasoning: None,
             sources: Vec::new(),
+            citation_anchors: Vec::new(),
         }
     }
 
@@ -12690,9 +13083,13 @@ mod e2e_tests {
                 usage: Usage {
                     input_tokens: 20,
                     output_tokens: 10,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: Some(self.text.to_string()),
                 sources: Vec::new(),
+                citation_anchors: Vec::new(),
             }
         }
     }
@@ -12796,9 +13193,14 @@ mod e2e_tests {
                 usage: ravenbot_models::Usage {
                     input_tokens: 8,
                     output_tokens: 5,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -13377,9 +13779,14 @@ mod honesty_tests {
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 5,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             } else {
                 let text = if round == 1 {
@@ -13394,9 +13801,14 @@ mod honesty_tests {
                     usage: Usage {
                         input_tokens: 20,
                         output_tokens: 6,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             }
         }
@@ -13590,9 +14002,14 @@ mod budget_tracking_tests {
                 usage: ravenbot_models::Usage {
                     input_tokens: 3,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -13955,6 +14372,7 @@ mod parity_tests {
         script: Vec<ModelResponse>,
         seen: std::sync::Mutex<Vec<Vec<(String, String)>>>,
         tool_counts: std::sync::Mutex<Vec<usize>>,
+        hosted_search_calls: std::sync::Mutex<Vec<bool>>,
     }
 
     impl ScriptProvider {
@@ -13964,6 +14382,7 @@ mod parity_tests {
                 script,
                 seen: std::sync::Mutex::new(Vec::new()),
                 tool_counts: std::sync::Mutex::new(Vec::new()),
+                hosted_search_calls: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -13972,6 +14391,9 @@ mod parity_tests {
     impl ModelProviderTrait for ScriptProvider {
         fn provider_type(&self) -> ravenbot_core::ModelProvider {
             ravenbot_core::ModelProvider::OpenRouter
+        }
+        fn supports_hosted_search(&self) -> bool {
+            true
         }
         fn with_model(self: Box<Self>, _m: String) -> Box<dyn ModelProviderTrait> {
             Box::new(*self)
@@ -14012,9 +14434,14 @@ mod parity_tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 });
             if let Some(text) = &resp.content {
                 if !text.is_empty() {
@@ -14022,6 +14449,30 @@ mod parity_tests {
                 }
             }
             Ok(resp)
+        }
+        async fn complete_stream_with_options(
+            &self,
+            messages: &[ModelMessage],
+            tools: &[ToolDefinition],
+            temperature: f32,
+            max_tokens: u32,
+            on_delta: DeltaCallback,
+            enable_reasoning: bool,
+            options: &ravenbot_models::ModelCallOptions,
+        ) -> Result<ModelResponse, ravenbot_models::ModelError> {
+            self.hosted_search_calls
+                .lock()
+                .unwrap()
+                .push(options.hosted_web_search);
+            self.complete_stream(
+                messages,
+                tools,
+                temperature,
+                max_tokens,
+                on_delta,
+                enable_reasoning,
+            )
+            .await
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
             Ok(true)
@@ -14047,6 +14498,79 @@ mod parity_tests {
             .unwrap();
         let run = ravenbot_core::Run::new(bot.id, thread.id);
         (thread, run)
+    }
+
+    #[tokio::test]
+    async fn hosted_search_checkpoint_failure_stops_before_client_tools() {
+        let db = temp_db().await;
+        let runtime = Runtime::new(db.clone());
+        let mut run = ravenbot_core::Run::new(Uuid::new_v4(), Uuid::new_v4());
+        db.pool().close().await;
+
+        let error = runtime
+            .account_and_checkpoint_hosted_search_usage(
+                &mut run,
+                &[],
+                0,
+                &ravenbot_core::SourceAccumulator::default(),
+                &Usage {
+                    hosted_search_requests: 1,
+                    ..Usage::default()
+                },
+                true,
+                4,
+            )
+            .await
+            .expect_err("a failed allowance checkpoint must stop the run");
+
+        assert!(matches!(
+            error,
+            RuntimeError::Database(_) | RuntimeError::Sql(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn hosted_search_default_is_resolved_once_and_passed_to_the_provider() {
+        let db = temp_db().await;
+        let runtime = Arc::new(Runtime::new(db.clone()));
+        let mut bot = Bot::new("Searching", "hosted search policy test");
+        bot.config.hosted_web_search = true;
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .unwrap();
+        let (_thread, mut run) = seed_run(&db, &bot).await;
+        let provider = Arc::new(ScriptProvider::new(vec![ModelResponse {
+            content: Some("Grounded answer.".to_string()),
+            tool_calls: vec![],
+            usage: Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                hosted_search_requests: 1,
+                hosted_search_cost: Some(0.007),
+            },
+            reasoning: None,
+            sources: Vec::new(),
+            citation_anchors: Vec::new(),
+        }]));
+        runtime
+            .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
+            .await;
+        runtime.execute_run(&mut run).await.expect("search run");
+        assert_eq!(run.hosted_web_search, Some(true));
+        assert_eq!(*provider.hosted_search_calls.lock().unwrap(), vec![true]);
+        assert!(run.tool_cost >= 0.007);
+
+        let (_, mut overridden) = seed_run(&db, &bot).await;
+        overridden.hosted_web_search = Some(false);
+        runtime
+            .execute_run(&mut overridden)
+            .await
+            .expect("search-off override");
+        assert_eq!(overridden.hosted_web_search, Some(false));
+        assert_eq!(
+            *provider.hosted_search_calls.lock().unwrap(),
+            vec![true, false]
+        );
     }
 
     #[tokio::test]
@@ -14081,9 +14605,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 3,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: sources.clone(),
+
+                citation_anchors: Vec::new(),
             }])) as Arc<dyn ModelProviderTrait>))
             .await;
         let events = Arc::new(std::sync::Mutex::new(Vec::<StreamEvent>::new()));
@@ -14102,6 +14631,7 @@ mod parity_tests {
                     bot_id,
                     thread_id,
                     sources,
+                    ..
                 } => Some((*bot_id, *thread_id, sources.clone())),
                 _ => None,
             })
@@ -14123,6 +14653,69 @@ mod parity_tests {
             })
             .expect("persisted assistant sources");
         assert_eq!(persisted, sources);
+    }
+
+    #[tokio::test]
+    async fn identical_citation_anchors_are_republished_after_a_new_model_round() {
+        let db = temp_db().await;
+        let runtime = Runtime::new(db.clone());
+        let events = Arc::new(std::sync::Mutex::new(Vec::<StreamEvent>::new()));
+        let captured = events.clone();
+        runtime.set_stream_emitter(Some(Arc::new(move |event| {
+            captured.lock().unwrap().push(event);
+        })));
+        let source = ravenbot_core::Source::sanitized_with_provider(
+            "https://example.com/repeated",
+            Some("Repeated source"),
+            None,
+            Some("openrouter"),
+        )
+        .unwrap();
+        let response = ModelResponse {
+            content: Some("Grounded".to_string()),
+            tool_calls: vec![],
+            usage: Usage::default(),
+            reasoning: None,
+            sources: vec![source],
+            citation_anchors: vec![ravenbot_core::CitationAnchor {
+                source_index: 0,
+                start: 0,
+                end: 8,
+            }],
+        };
+        let mut accumulator = ravenbot_core::SourceAccumulator::default();
+        let mut anchors = Vec::new();
+        let bot_id = Uuid::new_v4();
+        let thread_id = Uuid::new_v4();
+
+        runtime.collect_response_sources(
+            bot_id,
+            thread_id,
+            &mut accumulator,
+            &mut anchors,
+            &response,
+        );
+        runtime.collect_response_sources(
+            bot_id,
+            thread_id,
+            &mut accumulator,
+            &mut anchors,
+            &response,
+        );
+
+        let source_events: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Sources {
+                    citation_anchors, ..
+                } => Some(citation_anchors.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(source_events.len(), 2);
+        assert!(source_events.iter().all(|event| event.len() == 1));
     }
 
     #[tokio::test]
@@ -14161,9 +14754,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 3,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("Wrote the isolated note.".to_string()),
@@ -14171,9 +14769,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 7,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ];
         runtime
@@ -14244,9 +14847,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("Understood.".to_string()),
@@ -14254,9 +14862,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 6,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -14342,9 +14955,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("Deploying.".to_string()),
@@ -14352,9 +14970,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 6,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -14477,9 +15100,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("Key stored.".to_string()),
@@ -14487,9 +15115,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 6,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -14941,9 +15574,14 @@ mod parity_tests {
             usage: Usage {
                 input_tokens: 4,
                 output_tokens: 2,
+
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
             },
             reasoning: None,
             sources: Vec::new(),
+
+            citation_anchors: Vec::new(),
         })
         .take(6)
         .collect::<Vec<_>>();
@@ -15253,9 +15891,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 3,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("Saved both.".to_string()),
@@ -15263,9 +15906,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 7,
                     output_tokens: 2,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ];
         let provider = Arc::new(ScriptProvider::new(script));
@@ -15296,6 +15944,9 @@ mod parity_tests {
             fn provider_type(&self) -> ravenbot_core::ModelProvider {
                 ravenbot_core::ModelProvider::OpenAI
             }
+            fn supports_hosted_search(&self) -> bool {
+                true
+            }
             fn with_model(self: Box<Self>, _m: String) -> Box<dyn ModelProviderTrait> {
                 self
             }
@@ -15318,6 +15969,49 @@ mod parity_tests {
                 _r: bool,
             ) -> Result<ModelResponse, ravenbot_models::ModelError> {
                 Err(ravenbot_models::ModelError::Auth("primary down".into()))
+            }
+            async fn complete_stream_with_options(
+                &self,
+                messages: &[ModelMessage],
+                tools: &[ToolDefinition],
+                temperature: f32,
+                max_tokens: u32,
+                on_delta: DeltaCallback,
+                enable_reasoning: bool,
+                _options: &ravenbot_models::ModelCallOptions,
+            ) -> Result<ModelResponse, ravenbot_models::ModelError> {
+                self.complete_stream(
+                    messages,
+                    tools,
+                    temperature,
+                    max_tokens,
+                    on_delta,
+                    enable_reasoning,
+                )
+                .await
+            }
+            async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
+                Ok(false)
+            }
+        }
+
+        struct UnsupportedProvider;
+        #[async_trait::async_trait]
+        impl ModelProviderTrait for UnsupportedProvider {
+            fn provider_type(&self) -> ravenbot_core::ModelProvider {
+                ravenbot_core::ModelProvider::OpenAI
+            }
+            fn with_model(self: Box<Self>, _m: String) -> Box<dyn ModelProviderTrait> {
+                self
+            }
+            async fn complete(
+                &self,
+                _m: &[ModelMessage],
+                _t: &[ToolDefinition],
+                _temp: f32,
+                _max: u32,
+            ) -> Result<ModelResponse, ravenbot_models::ModelError> {
+                unreachable!("unsupported hosted-search provider must not be called")
             }
             async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
                 Ok(false)
@@ -15330,6 +16024,9 @@ mod parity_tests {
             fn provider_type(&self) -> ravenbot_core::ModelProvider {
                 ravenbot_core::ModelProvider::Anthropic
             }
+            fn supports_hosted_search(&self) -> bool {
+                true
+            }
             fn with_model(self: Box<Self>, _m: String) -> Box<dyn ModelProviderTrait> {
                 self
             }
@@ -15346,9 +16043,14 @@ mod parity_tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             }
             async fn complete_stream(
@@ -15366,10 +16068,35 @@ mod parity_tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
+            }
+            async fn complete_stream_with_options(
+                &self,
+                messages: &[ModelMessage],
+                tools: &[ToolDefinition],
+                temperature: f32,
+                max_tokens: u32,
+                on_delta: DeltaCallback,
+                enable_reasoning: bool,
+                _options: &ravenbot_models::ModelCallOptions,
+            ) -> Result<ModelResponse, ravenbot_models::ModelError> {
+                self.complete_stream(
+                    messages,
+                    tools,
+                    temperature,
+                    max_tokens,
+                    on_delta,
+                    enable_reasoning,
+                )
+                .await
             }
             async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
                 Ok(true)
@@ -15382,10 +16109,51 @@ mod parity_tests {
             vec![Arc::new(FailProvider), Arc::new(OkProvider)];
         let cb: DeltaCallback = Arc::new(|_| {});
         let (resp, idx) = runtime
-            .call_model(&chain, 0, &[], &[], 0.0, 100, cb, false)
+            .call_model(&chain, 0, &[], &[], 0.0, 100, cb.clone(), false)
             .await
             .expect("fallback should answer");
         assert_eq!(idx, 1, "must report the fallback provider index");
+        assert_eq!(resp.content.as_deref(), Some("fallback answer"));
+
+        let fail_closed_chain: Vec<Arc<dyn ModelProviderTrait>> =
+            vec![Arc::new(FailProvider), Arc::new(UnsupportedProvider)];
+        let error = runtime
+            .call_model_with_options(
+                &fail_closed_chain,
+                0,
+                &[],
+                &[],
+                0.0,
+                100,
+                cb.clone(),
+                false,
+                &ravenbot_models::ModelCallOptions {
+                    hosted_web_search: true,
+                },
+            )
+            .await
+            .expect_err("hosted search must fail closed rather than use an ungrounded fallback");
+        assert!(error.to_string().contains("primary down"), "{error}");
+
+        let supported_fallback_chain: Vec<Arc<dyn ModelProviderTrait>> =
+            vec![Arc::new(UnsupportedProvider), Arc::new(OkProvider)];
+        let (resp, idx) = runtime
+            .call_model_with_options(
+                &supported_fallback_chain,
+                0,
+                &[],
+                &[],
+                0.0,
+                100,
+                cb,
+                false,
+                &ravenbot_models::ModelCallOptions {
+                    hosted_web_search: true,
+                },
+            )
+            .await
+            .expect("an unsupported primary must not hide a supported secondary");
+        assert_eq!(idx, 1);
         assert_eq!(resp.content.as_deref(), Some("fallback answer"));
     }
 
@@ -15481,9 +16249,14 @@ mod parity_tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             }
             async fn complete_stream(
@@ -15501,9 +16274,14 @@ mod parity_tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             }
             async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -15830,11 +16608,15 @@ mod parity_tests {
             runtime: Arc<Runtime>,
             run_id: Uuid,
             calls: AtomicUsize,
+            hosted_search_calls: std::sync::Mutex<Vec<bool>>,
         }
         #[async_trait::async_trait]
         impl ModelProviderTrait for PauseProvider {
             fn provider_type(&self) -> ravenbot_core::ModelProvider {
                 ravenbot_core::ModelProvider::OpenRouter
+            }
+            fn supports_hosted_search(&self) -> bool {
+                true
             }
             fn with_model(self: Box<Self>, _m: String) -> Box<dyn ModelProviderTrait> {
                 Box::new(*self)
@@ -15848,7 +16630,7 @@ mod parity_tests {
             ) -> Result<ModelResponse, ravenbot_models::ModelError> {
                 unreachable!()
             }
-            async fn complete_stream(
+            async fn complete_stream_with_options(
                 &self,
                 _m: &[ModelMessage],
                 _t: &[ToolDefinition],
@@ -15856,7 +16638,12 @@ mod parity_tests {
                 _max: u32,
                 _cb: DeltaCallback,
                 _r: bool,
+                options: &ravenbot_models::ModelCallOptions,
             ) -> Result<ModelResponse, ravenbot_models::ModelError> {
+                self.hosted_search_calls
+                    .lock()
+                    .unwrap()
+                    .push(options.hosted_web_search);
                 let round = self.calls.fetch_add(1, Ordering::SeqCst);
                 if round == 0 {
                     // Ask for a pause, then request a tool so the checkpoint is
@@ -15872,9 +16659,14 @@ mod parity_tests {
                         usage: Usage {
                             input_tokens: 2,
                             output_tokens: 1,
+
+                            hosted_search_requests: 2,
+                            hosted_search_cost: None,
                         },
                         reasoning: None,
                         sources: Vec::new(),
+
+                        citation_anchors: Vec::new(),
                     })
                 } else {
                     Ok(ModelResponse {
@@ -15883,9 +16675,14 @@ mod parity_tests {
                         usage: Usage {
                             input_tokens: 3,
                             output_tokens: 2,
+
+                            hosted_search_requests: 0,
+                            hosted_search_cost: None,
                         },
                         reasoning: None,
                         sources: Vec::new(),
+
+                        citation_anchors: Vec::new(),
                     })
                 }
             }
@@ -15896,7 +16693,8 @@ mod parity_tests {
 
         let db = temp_db().await;
         let runtime = Arc::new(Runtime::new(db.clone()));
-        let bot = Bot::new("Resumable", "pause/resume test");
+        let mut bot = Bot::new("Resumable", "pause/resume test");
+        bot.config.hosted_web_search = true;
         ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
             .await
             .unwrap();
@@ -15907,6 +16705,7 @@ mod parity_tests {
             runtime: runtime.clone(),
             run_id,
             calls: AtomicUsize::new(0),
+            hosted_search_calls: std::sync::Mutex::new(Vec::new()),
         });
         runtime
             .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
@@ -15927,13 +16726,22 @@ mod parity_tests {
             run.checkpoint.is_some(),
             "a resume checkpoint must be written"
         );
+        assert_eq!(
+            run.checkpoint.as_ref().unwrap().state_data["hosted_search_uses_remaining"],
+            2
+        );
 
-        // Resume: restores the checkpoint and completes.
+        // Resume: restores the checkpoint and completes without refreshing the
+        // run-wide hosted-search allowance.
         runtime
             .execute_run(&mut run)
             .await
             .expect("resume completes");
         assert_eq!(run.state, ravenbot_core::RunState::Completed);
+        assert_eq!(
+            provider.hosted_search_calls.lock().unwrap().as_slice(),
+            &[true, true]
+        );
         assert_eq!(
             provider.calls.load(Ordering::SeqCst),
             2,
@@ -15974,9 +16782,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 2,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("done".to_string()),
@@ -15984,9 +16797,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 3,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ]));
         runtime
@@ -16080,9 +16898,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 2,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("saved".to_string()),
@@ -16090,9 +16913,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 3,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ]));
         runtime
@@ -16158,6 +16986,7 @@ mod parity_tests {
                 depth: 0,
                 auto_allow: false,
                 approval_policy: Some("review"),
+                hosted_web_search: None,
                 request_fingerprint: None,
                 not_before: None,
             },
@@ -16198,9 +17027,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 2,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("I stopped at the review gate.".to_string()),
@@ -16208,9 +17042,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 3,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ]));
         runtime
@@ -16278,9 +17117,14 @@ mod parity_tests {
             usage: Usage {
                 input_tokens: 2,
                 output_tokens: 1,
+
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
             },
             reasoning: None,
             sources: Vec::new(),
+
+            citation_anchors: Vec::new(),
         }]));
         runtime
             .set_provider_override(Some(provider as Arc<dyn ModelProviderTrait>))
@@ -16353,9 +17197,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 2,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("done".to_string()),
@@ -16363,9 +17212,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 3,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ]));
         runtime
@@ -16441,9 +17295,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 2,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             }])) as Arc<dyn ModelProviderTrait>))
             .await;
 
@@ -16506,9 +17365,14 @@ mod parity_tests {
             usage: Usage {
                 input_tokens: 8,
                 output_tokens: 4,
+
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
             },
             reasoning: None,
             sources: Vec::new(),
+
+            citation_anchors: Vec::new(),
         }]));
         runtime
             .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
@@ -16563,9 +17427,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 2,
                     output_tokens: 0,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
             ModelResponse {
                 content: Some("Recovered.".to_string()),
@@ -16573,9 +17442,14 @@ mod parity_tests {
                 usage: Usage {
                     input_tokens: 3,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             },
         ]));
         runtime
@@ -16619,9 +17493,14 @@ mod parity_tests {
             usage: Usage {
                 input_tokens: 1,
                 output_tokens: 1,
+
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
             },
             reasoning: None,
             sources: Vec::new(),
+
+            citation_anchors: Vec::new(),
         }];
         runtime
             .set_provider_override(Some(
@@ -16695,9 +17574,14 @@ mod parity_tests {
                         usage: Usage {
                             input_tokens: 2,
                             output_tokens: 1,
+
+                            hosted_search_requests: 0,
+                            hosted_search_cost: None,
                         },
                         reasoning: None,
                         sources: Vec::new(),
+
+                        citation_anchors: Vec::new(),
                     })
                 } else {
                     Ok(ModelResponse {
@@ -16706,9 +17590,14 @@ mod parity_tests {
                         usage: Usage {
                             input_tokens: 3,
                             output_tokens: 2,
+
+                            hosted_search_requests: 0,
+                            hosted_search_cost: None,
                         },
                         reasoning: None,
                         sources: Vec::new(),
+
+                        citation_anchors: Vec::new(),
                     })
                 }
             }
@@ -16839,9 +17728,14 @@ mod office_tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -17162,9 +18056,14 @@ mod final_answer_tests {
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 5,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             } else {
                 let round = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -17178,9 +18077,14 @@ mod final_answer_tests {
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 5,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 })
             }
         }
@@ -17586,6 +18490,7 @@ mod incomplete_stream_tests {
             Err(ModelError::IncompleteStream {
                 partial: self.partial.to_string(),
                 sources: self.sources.clone(),
+                citation_anchors: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ModelError> {

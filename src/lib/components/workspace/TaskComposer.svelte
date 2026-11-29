@@ -8,6 +8,7 @@
   import { onMount, tick } from "svelte";
   import { Check, Loader2, Search, Telescope, Rocket, LifeBuoy, X } from "@lucide/svelte";
   import { t } from "$lib/i18n";
+  import { supportsExplicitHostedSearch } from "$lib/hostedSearch";
   import { rememberFocus, trapFocus } from "$lib/a11y";
   import { workspace } from "$lib/workspace.svelte";
   import SimpleSelect from "$lib/components/SimpleSelect.svelte";
@@ -37,13 +38,25 @@
   let instruction = $state("");
   let expectedResult = $state("");
   let lockBrowser = $state(false);
+  let hostedSearch = $state(false);
   let selectedTemplate = $state<TaskTemplateId | null>(null);
   let busy = $state(false);
   let error = $state("");
   let idempotencyConflict = $state(false);
 
-  const bots = $derived(workspace.bots as Array<{ id: string; name: string }>);
+  const bots = $derived(workspace.bots as Array<{
+    id: string;
+    name: string;
+    config?: { model_provider?: string; model_id?: string; hosted_web_search?: boolean };
+  }>);
   const agentOptions = $derived(bots.map((bot) => ({ value: bot.id, label: bot.name })));
+  const selectedBot = $derived(bots.find((bot) => bot.id === targetBotId));
+  const hostedSearchProviderSupported = $derived(
+    selectedBot?.config?.model_provider?.toLowerCase() === "openrouter",
+  );
+  const hostedSearchSupported = $derived(
+    supportsExplicitHostedSearch(selectedBot?.config?.model_provider, selectedBot?.config?.model_id),
+  );
   const titleCount = $derived(Array.from(title).length);
   const instructionCount = $derived(Array.from(instruction).length);
   const expectedCount = $derived(Array.from(expectedResult).length);
@@ -54,6 +67,10 @@
     restoreFocus = rememberFocus();
     void tick().then(() => titleInput?.focus());
     return () => restoreFocus?.();
+  });
+
+  $effect(() => {
+    hostedSearch = hostedSearchSupported && Boolean(selectedBot?.config?.hosted_web_search);
   });
 
   $effect(() => {
@@ -118,6 +135,7 @@
         instruction,
         expectedResult,
         resources: lockBrowser ? ["browser"] : [],
+        hostedWebSearch: hostedSearchSupported && hostedSearch,
       });
       onCreated(task);
     } catch (cause) {
@@ -277,6 +295,25 @@
           <span class="min-w-0">
             <span class="block text-xs font-semibold text-[var(--text-secondary)]">{t("tasks.browserLock")}</span>
             <span class="mt-0.5 block text-[11px] leading-4 text-[var(--text-muted)]">{t("tasks.workspaceLockHint")}</span>
+          </span>
+        </label>
+
+        <label class="flex cursor-pointer items-start gap-2 rounded-xl border border-[var(--hairline)] bg-[var(--surface-1)] p-3">
+          <input
+            type="checkbox"
+            bind:checked={hostedSearch}
+            disabled={!hostedSearchSupported}
+            class="mt-0.5 size-3.5 accent-[var(--brand)] disabled:cursor-not-allowed"
+          />
+          <span class="min-w-0">
+            <span class="block text-xs font-semibold text-[var(--text-secondary)]">{t("tasks.hostedSearch")}</span>
+            <span class="mt-0.5 block text-[11px] leading-4 text-[var(--text-muted)]">
+              {hostedSearchSupported
+                ? t("tasks.hostedSearchHint")
+                : hostedSearchProviderSupported
+                  ? t("settings.hostedSearchModelUnsupported")
+                  : t("settings.hostedSearchUnsupported")}
+            </span>
           </span>
         </label>
 

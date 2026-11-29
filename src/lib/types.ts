@@ -35,6 +35,8 @@ export interface BotConfig {
   voice_id: string | null;
   /** Read this bot's replies aloud automatically as they land. */
   auto_read: boolean;
+  /** Explicitly allow supported providers to host bounded web search. */
+  hosted_web_search?: boolean;
   /** Allow this agent to control the host computer (mouse/keyboard). */
   host_control: boolean;
   /** Project folder this agent works in (null = inherit office/channel). */
@@ -99,6 +101,13 @@ export interface Thread {
 
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
+/** A half-open UTF-16 range in the final Markdown source of a Text message. */
+export interface CitationAnchor {
+  source_index: number;
+  start: number;
+  end: number;
+}
+
 export type ChecklistStatus = "Pending" | "InProgress" | "Completed" | "Failed" | "Skipped";
 
 export interface Attachment {
@@ -137,6 +146,7 @@ export type MessageContent =
       type: "Text";
       text: string;
       sources?: WebSource[];
+      citation_anchors?: CitationAnchor[];
       reasoning?: string | null;
       tools?: ToolTrace[];
       spans?: TraceSpan[];

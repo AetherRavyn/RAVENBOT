@@ -40,6 +40,7 @@ export interface AgentTask {
   depth: number;
   auto_allow: boolean;
   approval_policy: string | null;
+  hosted_web_search: boolean | null;
   result: string | null;
   error: string | null;
   created_at: string;
@@ -58,6 +59,7 @@ export interface CreateAgentTaskInput {
   instruction: string;
   expectedResult: string;
   resources: string[];
+  hostedWebSearch?: boolean;
 }
 
 /** Task states that are not yet over. */
@@ -122,6 +124,7 @@ class AgentTasks {
         instruction: input.instruction,
         expectedResult: input.expectedResult,
         resources: input.resources,
+        hostedWebSearch: input.hostedWebSearch,
       });
       this.items = [task, ...this.items.filter((item) => item.id !== task.id)];
       this.error = null;

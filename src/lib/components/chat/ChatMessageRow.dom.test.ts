@@ -151,4 +151,22 @@ describe("ChatMessageRow", () => {
     });
     expect(container.querySelector('[data-message-id="msg-9"]')).not.toBeNull();
   });
+
+  it("threads persisted sources and citation anchors into the markdown renderer", async () => {
+    const onOpenSource = vi.fn();
+    const text = "A cited claim.";
+    const start = text.indexOf("cited");
+    const { getByRole } = render(ChatMessageRow, {
+      props: {
+        isUser: false,
+        text,
+        sources: [{ url: "https://example.com/docs", title: "Docs" }],
+        citation_anchors: [{ source_index: 0, start, end: start + "cited".length }],
+        onOpenSource,
+      },
+    });
+
+    await fireEvent.click(getByRole("button", { name: "Open source 1" }));
+    expect(onOpenSource).toHaveBeenCalledWith("https://example.com/docs");
+  });
 });

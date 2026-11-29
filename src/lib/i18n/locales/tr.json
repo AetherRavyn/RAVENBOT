@@ -212,6 +212,8 @@
     "open": "Görseli aç"
   },
   "thread": {
+    "hostedSearch": "Barındırılan arama",
+    "hostedSearchHint": "Bu çalışma için OpenRouter’ın genel web aramasını kullan (ücret ekleyebilir; en fazla dört arama).",
     "threads": "Konuşmalar",
     "noThreads": "Henüz konuşma yok",
     "welcome": "{{name}} ile sohbet başlat",
@@ -333,6 +335,11 @@
     "you": "Sen"
   },
   "settings": {
+    "hostedSearch": "Barındırılan web araması",
+    "hostedSearchEnable": "OpenRouter’ın güncel kaynakları için genel web’de arama yapmasına izin ver",
+    "hostedSearchHint": "Arama varsayılan olarak kapalıdır. OpenRouter ek ücret uygulayabilir; her çalışma en fazla dört arama ve her istek için iki arama/toplam beş sonuç sınırlıdır.",
+    "hostedSearchUnsupported": "Bu sürümde barındırılan arama yalnızca OpenRouter için kullanılabilir.",
+    "hostedSearchModelUnsupported": "Bu OpenRouter modeli varsayılan olarak web araması yapar; bu nedenle RAVENBOT aramanın kapalı olduğunu garanti edemez.",
     "title": "Ayarlar",
     "apiKeys": "API anahtarları",
     "apiKeysDesc": "Model sağlayıcıları için API anahtarlarını yapılandır. Anahtarlar mümkün olduğunda işletim sistemi anahtar zincirinde, olmadığında yerel veritabanında saklanır.",
@@ -2191,7 +2198,9 @@
     "artifact": "Çıktı",
     "artifactTip": "Çıktı panelinde aç (kanvas)",
     "reasoning": "🧠 Akıl yürütme",
-    "table": "Tablo"
+    "table": "Tablo",
+    "citationOpen": "Kaynak {{number}} aç",
+    "citationTitle": "Kaynak {{number}} aç: {{title}}"
   },
   "avatar": {
     "preview": "Ajan kimliği önizlemesi",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "Kritik"
   },
   "tasks": {
+    "hostedSearch": "Barındırılan web aramasını kullan",
+    "hostedSearchHint": "OpenRouter arama ücreti ekleyebilir. Bu görev en fazla dört arama ve her istek için iki arama/toplam beş sonuç sınırlıdır.",
     "title": "Görevler",
     "subtitle": "Ajanların filoda kuyruğa aldığı, çalıştırdığı veya bitirdiği arka plan işleri.",
     "empty": "Henüz görev yok.",

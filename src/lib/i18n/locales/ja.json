@@ -212,6 +212,8 @@
     "open": "画像を開く"
   },
   "thread": {
+    "hostedSearch": "ホスト検索",
+    "hostedSearchHint": "この実行に OpenRouter の公開ウェブ検索を使用します（料金が追加される場合があります。最大4回の検索）。",
     "threads": "スレッド",
     "noThreads": "スレッドはまだありません",
     "welcome": "{{name}} との会話を始めましょう",
@@ -333,6 +335,11 @@
     "you": "あなた"
   },
   "settings": {
+    "hostedSearch": "ホスト型ウェブ検索",
+    "hostedSearchEnable": "OpenRouter が公開ウェブから最新の情報源を検索することを許可する",
+    "hostedSearchHint": "検索は既定で無効です。OpenRouter は追加料金を請求する場合があります。各実行は最大4回の検索、各リクエストは最大2回の検索と合計5件の結果に制限されます。",
+    "hostedSearchUnsupported": "このバージョンでは、ホスト型検索は OpenRouter でのみ利用できます。",
+    "hostedSearchModelUnsupported": "この OpenRouter モデルは常に Web 検索を行うため、RAVENBOT は検索がオフであることを保証できません。",
     "title": "設定",
     "apiKeys": "APIキー",
     "apiKeysDesc": "モデルプロバイダーのAPIキーを設定します。利用可能な場合はOSのキーチェーン、なければローカルデータベースに保存されます。",
@@ -2094,7 +2101,9 @@
     "artifact": "アーティファクト",
     "artifactTip": "アーティファクトパネル（キャンバス）で開く",
     "reasoning": "🧠 推論",
-    "table": "表"
+    "table": "表",
+    "citationOpen": "出典 {{number}} を開く",
+    "citationTitle": "出典 {{number}} を開く: {{title}}"
   },
   "avatar": {
     "preview": "エージェント アイデンティティ プレビュー",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "重大"
   },
   "tasks": {
+    "hostedSearch": "ホスト型ウェブ検索を使用",
+    "hostedSearchHint": "OpenRouter は検索料金を追加する場合があります。このタスクは最大4回の検索、各リクエストは最大2回の検索と合計5件の結果に制限されます。",
     "title": "タスク",
     "subtitle": "フリート内でエージェントがキューに入れ、実行し、完了したバックグラウンド作業。",
     "empty": "タスクはまだありません。",

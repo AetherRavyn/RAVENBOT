@@ -1388,9 +1388,14 @@ mod tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 3,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -1444,9 +1449,14 @@ mod tests {
                 usage: Usage {
                     input_tokens: 10,
                     output_tokens: 5,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             })
         }
 
@@ -1581,9 +1591,14 @@ mod tests {
                 usage: Usage {
                     input_tokens: 7,
                     output_tokens: 3,
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,
                 },
                 reasoning: None,
                 sources: Vec::new(),
+
+                citation_anchors: Vec::new(),
             })
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
@@ -1620,9 +1635,12 @@ mod tests {
                 usage: Usage {
                     input_tokens: 12,
                     output_tokens: 8,
-                },
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,},
                 reasoning: None,
-                sources: Vec::new(),})
+                sources: Vec::new(),
+                citation_anchors: Vec::new(),})
         }
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
             Ok(true)

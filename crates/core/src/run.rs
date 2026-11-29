@@ -71,6 +71,9 @@ pub struct Run {
     pub thread_id: Uuid,
     /// Parent run (if this is a sub-run from delegation)
     pub parent_run_id: Option<Uuid>,
+    /// Creation-time hosted web search policy; `None` for legacy runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_web_search: Option<bool>,
     /// Current state
     pub state: RunState,
     /// Checkpoint for crash recovery
@@ -103,6 +106,7 @@ impl Run {
             bot_id,
             thread_id,
             parent_run_id: None,
+            hosted_web_search: None,
             state: RunState::Planning,
             checkpoint: None,
             outcome: None,
@@ -175,6 +179,25 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_runs_decode_without_a_hosted_web_search_snapshot() {
+        let run = Run::new(Uuid::new_v4(), Uuid::new_v4());
+        let legacy = serde_json::to_value(&run).expect("legacy run");
+        assert!(legacy.get("hosted_web_search").is_none());
+
+        let restored: Run = serde_json::from_value(legacy).expect("legacy run round trip");
+        assert_eq!(restored.hosted_web_search, None);
+
+        for enabled in [false, true] {
+            let mut run = run.clone();
+            run.hosted_web_search = Some(enabled);
+            let value = serde_json::to_value(&run).expect("search policy");
+            assert_eq!(value["hosted_web_search"], enabled);
+            let restored: Run = serde_json::from_value(value).expect("search policy round trip");
+            assert_eq!(restored.hosted_web_search, Some(enabled));
+        }
+    }
 
     #[test]
     fn a_terminal_outcome_sets_the_matching_state_and_clears_the_checkpoint() {

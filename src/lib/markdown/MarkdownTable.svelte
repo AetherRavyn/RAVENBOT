@@ -15,14 +15,26 @@
   import { t } from "$lib/i18n";
   import { tableToCsv, tableToMarkdown } from "$lib/markdown/tableExport";
   import { Check, Copy } from "@lucide/svelte";
+  import type { CitationAnchor } from "$lib/types";
+  import type { OpenSourceHandler, WebSource } from "$lib/sources";
 
   interface Props {
     table: Tokens.Table;
+    sources?: readonly WebSource[];
+    citation_anchors?: readonly CitationAnchor[];
+    onOpenSource?: OpenSourceHandler;
     streaming?: boolean;
     onOpenArtifact?: (code: string, lang: string) => void;
   }
 
-  let { table, streaming = false, onOpenArtifact }: Props = $props();
+  let {
+    table,
+    sources = [],
+    citation_anchors = [],
+    streaming = false,
+    onOpenArtifact,
+    onOpenSource,
+  }: Props = $props();
 
   const aligns = $derived(
     table.align.map((a) => a ?? "left"),
@@ -68,7 +80,7 @@
       <tr>
         {#each table.header as cell, i (i)}
           <th style="text-align: {aligns[i] ?? 'left'}">
-            <MarkdownInline tokens={lexInline(cell.text)} {onOpenArtifact} />
+            <MarkdownInline tokens={lexInline(cell.text)} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} />
           </th>
         {/each}
       </tr>
@@ -78,7 +90,7 @@
         <tr>
           {#each row as cell, ci (ci)}
             <td style="text-align: {aligns[ci] ?? 'left'}">
-              <MarkdownInline tokens={lexInline(cell.text)} {streaming} {onOpenArtifact} />
+              <MarkdownInline tokens={lexInline(cell.text)} {streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} />
             </td>
           {/each}
         </tr>

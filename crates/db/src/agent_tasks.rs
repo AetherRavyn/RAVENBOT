@@ -36,6 +36,8 @@ pub struct NewAgentTask<'a> {
     pub depth: u32,
     pub auto_allow: bool,
     pub approval_policy: Option<&'a str>,
+    /// Creation-time hosted web search policy; `None` leaves the snapshot unset.
+    pub hosted_web_search: Option<bool>,
     /// Hash of the human request fields, for idempotent conflict detection.
     pub request_fingerprint: Option<&'a str>,
     /// Earliest scheduler claim time. `None` keeps agent-started tasks immediate.
@@ -91,6 +93,7 @@ struct TaskRow {
     started_at: Option<String>,
     completed_at: Option<String>,
     updated_at: String,
+    hosted_web_search: Option<i64>,
 }
 
 fn parse_dt(value: &str) -> DateTime<Utc> {
@@ -154,6 +157,7 @@ impl TaskRow {
             started_at: parse_optional_dt(self.started_at.as_deref()),
             completed_at: parse_optional_dt(self.completed_at.as_deref()),
             updated_at: parse_dt(&self.updated_at),
+            hosted_web_search: self.hosted_web_search.map(|value| value != 0),
         }
     }
 }
@@ -161,7 +165,8 @@ impl TaskRow {
 const TASK_COLUMNS: &str = "id, owner_bot_id, target_bot_id, owner_thread_id, owner_run_id, \
      actor_id, actor_name, actor_role, actor_workspace_id, thread_id, run_id, office_id, title, \
      instruction, expected_result, state, resources, depends_on, workspace, depth, auto_allow, \
-     approval_policy, request_fingerprint, result, error, created_at, started_at, completed_at, updated_at";
+     approval_policy, request_fingerprint, result, error, created_at, started_at, completed_at, updated_at, \
+     hosted_web_search";
 
 pub struct AgentTaskQueries;
 
@@ -207,9 +212,9 @@ impl AgentTaskQueries {
               actor_name, actor_role, actor_workspace_id, thread_id, run_id, office_id, title,
               instruction, expected_result, state, resources, depends_on, workspace, depth,
               auto_allow, approval_policy, request_fingerprint, result, error, created_at,
-              started_at, completed_at, updated_at, not_before)
+              started_at, completed_at, updated_at, not_before, hosted_web_search)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'queued', ?, ?, ?, ?,
-                     ?, ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?)",
+                     ?, ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(new.owner_bot_id.to_string())
@@ -238,6 +243,7 @@ impl AgentTaskQueries {
             new.not_before
                 .map(|value| value.to_rfc3339_opts(SecondsFormat::Nanos, true)),
         )
+        .bind(new.hosted_web_search.map(i64::from))
         .execute(&mut *connection)
         .await
         .map_err(|error| format!("Could not create the task: {error}"))?;
@@ -1051,6 +1057,7 @@ mod tests {
             depth: 1,
             auto_allow: false,
             approval_policy: None,
+            hosted_web_search: None,
             request_fingerprint: None,
             not_before: None,
         }
@@ -1136,6 +1143,7 @@ mod tests {
                 depth: 1,
                 auto_allow: false,
                 approval_policy: None,
+                hosted_web_search: None,
                 request_fingerprint: None,
                 not_before: None,
             },
@@ -1150,6 +1158,36 @@ mod tests {
             .unwrap()
             .expect("loaded");
         assert_eq!(loaded.actor_name.as_deref(), Some("Chat user"));
+    }
+
+    #[tokio::test]
+    async fn hosted_web_search_snapshot_round_trips_nullable_values() {
+        let pool = db().await;
+        let (owner, target) = bots(&pool).await;
+
+        for expected in [None, Some(false), Some(true)] {
+            let thread = ravenbot_core::Thread::new_task(target, "Search policy task");
+            crate::queries::ThreadQueries::create(&pool, &thread)
+                .await
+                .expect("thread");
+            let mut new = new_task(owner, target, thread.id, &[], &[], "Search policy task");
+            new.hosted_web_search = expected;
+            let task = AgentTaskQueries::create(&pool, new).await.expect("task");
+            assert_eq!(task.hosted_web_search, expected);
+
+            let loaded = AgentTaskQueries::get(&pool, task.id)
+                .await
+                .expect("read")
+                .expect("task");
+            assert_eq!(loaded.hosted_web_search, expected);
+            let stored: Option<i64> =
+                sqlx::query_scalar("SELECT hosted_web_search FROM agent_tasks WHERE id = ?")
+                    .bind(task.id.to_string())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("stored snapshot");
+            assert_eq!(stored, expected.map(i64::from));
+        }
     }
 
     #[tokio::test]

@@ -256,6 +256,7 @@ impl CommandCodeProvider {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
                     sources: acc.sources().to_vec(),
+                    citation_anchors: acc.citation_anchors(),
                 });
             }
             Ok(acc.finish())
@@ -318,17 +319,28 @@ impl CommandCodeProvider {
                 .map(|u| Usage {
                     input_tokens: u.prompt_tokens,
                     output_tokens: u.completion_tokens,
+                    ..Usage::default()
                 })
                 .unwrap_or(Usage {
                     input_tokens: 0,
                     output_tokens: 0,
+                    ..Usage::default()
                 });
+            let content = streaming::openai_content_text(choice.message.content.as_ref());
+            let sources = citations::extract_citations(&raw, "commandcode");
+            let citation_anchors = citations::normalize_openai_citation_anchors(
+                content.as_deref().unwrap_or(""),
+                &sources,
+                &citations::extract_openai_citation_anchors(&raw),
+            );
+
             Ok(ModelResponse {
-                content: streaming::openai_content_text(choice.message.content.as_ref()),
+                content,
                 tool_calls,
                 usage,
                 reasoning: None,
-                sources: citations::extract_citations(&raw, "commandcode"),
+                sources,
+                citation_anchors,
             })
         }
     }
@@ -548,6 +560,7 @@ impl CommandCodeProvider {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
                     sources: acc.sources().to_vec(),
+                    citation_anchors: acc.citation_anchors(),
                 });
             }
             Ok(acc.finish())
@@ -594,19 +607,29 @@ impl CommandCodeProvider {
                     })
                 })
                 .collect();
+            let content = if content_text.is_empty() {
+                None
+            } else {
+                Some(content_text)
+            };
+            let sources = citations::extract_citations(&raw, "commandcode");
+            let citation_anchors = citations::normalize_openai_citation_anchors(
+                content.as_deref().unwrap_or(""),
+                &sources,
+                &citations::extract_openai_citation_anchors(&raw),
+            );
+
             Ok(ModelResponse {
-                content: if content_text.is_empty() {
-                    None
-                } else {
-                    Some(content_text)
-                },
+                content,
                 tool_calls,
                 usage: Usage {
                     input_tokens: resp.usage.input_tokens,
                     output_tokens: resp.usage.output_tokens,
+                    ..Usage::default()
                 },
                 reasoning: None,
-                sources: citations::extract_citations(&raw, "commandcode"),
+                sources,
+                citation_anchors,
             })
         }
     }

@@ -31,6 +31,7 @@ function createdTask(): AgentTask {
     depth: 0,
     auto_allow: false,
     approval_policy: "review",
+    hosted_web_search: null,
     result: null,
     error: null,
     created_at: "2026-11-28T10:00:00Z",
@@ -44,8 +45,8 @@ describe("TaskComposer", () => {
   beforeEach(() => {
     setLocale("en");
     workspace.bots = [
-      { id: "bot-1", name: "Atlas" },
-      { id: "bot-2", name: "Nova" },
+      { id: "bot-1", name: "Atlas", config: { model_provider: "ollama", hosted_web_search: false } },
+      { id: "bot-2", name: "Nova", config: { model_provider: "openrouter", model_id: "openai/gpt-4.1", hosted_web_search: true } },
     ];
   });
 
@@ -86,8 +87,17 @@ describe("TaskComposer", () => {
       instruction: "Inspect the rollback path.",
       expectedResult: "A verdict with evidence.",
       resources: ["browser"],
+      hostedWebSearch: true,
     });
     expect(onCreated).toHaveBeenCalledWith(createdTask());
+  });
+
+  it("disables hosted search for unsupported providers", async () => {
+    render(TaskComposer, { props: { initialBotId: "bot-1", onCreate: vi.fn(), onCreated: vi.fn(), onClose: vi.fn() } });
+    const checkbox = screen.getByLabelText(/Use hosted web search/i) as HTMLInputElement;
+    expect(checkbox.disabled).toBe(true);
+    expect(checkbox.checked).toBe(false);
+    expect(screen.getByText(/only for OpenRouter/i)).not.toBeNull();
   });
 
   it("validates required fields before invoking the backend", async () => {

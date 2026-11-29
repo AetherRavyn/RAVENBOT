@@ -4,7 +4,7 @@
 //! only documented citation paths. It never recursively harvests arbitrary URLs
 //! from model output and skips malformed entries without failing a completion.
 
-use ravenbot_core::{push_source_unique, Source};
+use ravenbot_core::{normalize_citation_anchors, push_source_unique, CitationAnchor, Source};
 use serde_json::Value;
 
 const MAX_CANDIDATES: usize = 100;
@@ -71,6 +71,102 @@ pub fn extract_openai(value: &Value, provider: &str) -> Vec<Source> {
         }
     }
     out
+}
+
+/// A URL citation whose offsets are resolved only after the final text and
+/// deduplicated source list are known. Missing/non-integer offsets stay absent
+/// so one malformed annotation cannot discard otherwise valid citations.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenAiCitationAnchor {
+    url: String,
+    start: Option<u32>,
+    end: Option<u32>,
+}
+
+fn citation_offset(value: &Value, key: &str) -> Option<u32> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|offset| u32::try_from(offset).ok())
+}
+
+fn annotation_offset(annotation: &Value, citation: &Value, key: &str) -> Option<u32> {
+    citation_offset(citation, key).or_else(|| citation_offset(annotation, key))
+}
+
+fn push_openai_anchor_candidates(value: &Value, out: &mut Vec<OpenAiCitationAnchor>) {
+    let Some(annotations) = value.get("annotations").and_then(Value::as_array) else {
+        return;
+    };
+    for annotation in annotations.iter().take(MAX_CANDIDATES) {
+        if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
+            continue;
+        }
+        let citation = annotation.get("url_citation").unwrap_or(annotation);
+        let Some(url) = citation
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.trim().is_empty())
+        else {
+            continue;
+        };
+        out.push(OpenAiCitationAnchor {
+            url: url.to_string(),
+            start: annotation_offset(annotation, citation, "start_index"),
+            end: annotation_offset(annotation, citation, "end_index"),
+        });
+    }
+}
+
+/// Extract OpenAI/OpenRouter URL-citation candidates from the same documented
+/// annotation locations used for footer sources.
+pub(crate) fn extract_openai_citation_anchors(value: &Value) -> Vec<OpenAiCitationAnchor> {
+    let mut out = Vec::new();
+    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+        if let Some(choice) = choices.first() {
+            if let Some(message) = choice.get("message") {
+                push_openai_anchor_candidates(message, &mut out);
+            }
+            if let Some(delta) = choice.get("delta") {
+                push_openai_anchor_candidates(delta, &mut out);
+            }
+        }
+    }
+    push_openai_anchor_candidates(value, &mut out);
+    if let Some(output) = value.get("output").and_then(Value::as_array) {
+        for item in output.iter().take(MAX_CANDIDATES) {
+            if let Some(content) = item.get("content").and_then(Value::as_array) {
+                for block in content.iter().take(MAX_CANDIDATES) {
+                    push_openai_anchor_candidates(block, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Remap provider URLs to the final source snapshot, then validate UTF-16
+/// offsets, deduplicate, sort, and cap the resulting anchors.
+pub(crate) fn normalize_openai_citation_anchors(
+    text: &str,
+    sources: &[Source],
+    candidates: &[OpenAiCitationAnchor],
+) -> Vec<CitationAnchor> {
+    let anchors = candidates.iter().filter_map(|candidate| {
+        let start = candidate.start?;
+        let end = candidate.end?;
+        let source = Source::sanitized(&candidate.url, None, None)?;
+        let key = source.dedupe_key();
+        let source_index = sources
+            .iter()
+            .position(|source| source.dedupe_key() == key)?;
+        Some(CitationAnchor {
+            source_index: u32::try_from(source_index).ok()?,
+            start,
+            end,
+        })
+    });
+    normalize_citation_anchors(text, sources, anchors)
 }
 
 /// Perplexity search results, xAI URL lists, and legacy URL-only citations.
@@ -296,5 +392,62 @@ mod tests {
         let sources = extract_citations(&value, "openai");
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].url, "https://example.com/valid");
+    }
+
+    #[test]
+    fn openai_anchors_remap_canonical_urls_and_drop_invalid_final_offsets() {
+        let value = json!({
+            "choices": [{"message": {"annotations": [
+                {"type": "url_citation", "url_citation": {
+                    "url": "https://EXAMPLE.com:443/a/../doc#part",
+                    "start_index": 2,
+                    "end_index": 3
+                }},
+                {"type": "url_citation", "url_citation": {
+                    "url": "https://example.com/doc#other",
+                    "start_index": 0,
+                    "end_index": 1
+                }},
+                {"type": "url_citation", "url_citation": {
+                    "url": "https://example.com/doc",
+                    "start_index": 1,
+                    "end_index": 99
+                }},
+                {"type": "url_citation", "url_citation": {
+                    "url": "https://example.com/doc",
+                    "start_index": 3,
+                    "end_index": 2
+                }},
+                {"type": "url_citation", "url_citation": {
+                    "url": "https://example.com/doc",
+                    "start_index": "bad",
+                    "end_index": 1
+                }},
+                {"type": "url_citation", "url_citation": {
+                    "url": "https://example.com/not-in-final-sources",
+                    "start_index": 0,
+                    "end_index": 1
+                }}
+            ]}}]
+        });
+        let sources =
+            vec![Source::sanitized("https://example.com/doc#final", Some("Docs"), None).unwrap()];
+        let candidates = extract_openai_citation_anchors(&value);
+        assert_eq!(candidates.len(), 6);
+        assert_eq!(
+            normalize_openai_citation_anchors("Abcd", &sources, &candidates),
+            vec![
+                CitationAnchor {
+                    source_index: 0,
+                    start: 0,
+                    end: 1,
+                },
+                CitationAnchor {
+                    source_index: 0,
+                    start: 2,
+                    end: 3,
+                },
+            ]
+        );
     }
 }

@@ -212,6 +212,8 @@
     "open": "Bild öffnen"
   },
   "thread": {
+    "hostedSearch": "Hostsuche",
+    "hostedSearchHint": "Öffentliche Websuche von OpenRouter für diesen Lauf verwenden (kann Kosten verursachen; auf vier Suchen begrenzt).",
     "threads": "Unterhaltungen",
     "noThreads": "Noch keine Unterhaltungen",
     "welcome": "Starte eine Unterhaltung mit {{name}}",
@@ -333,6 +335,11 @@
     "you": "Du"
   },
   "settings": {
+    "hostedSearch": "Hostgestützte Websuche",
+    "hostedSearchEnable": "OpenRouter erlauben, das öffentliche Web nach aktuellen Quellen zu durchsuchen",
+    "hostedSearchHint": "Die Suche ist standardmäßig deaktiviert. OpenRouter kann zusätzliche Gebühren verursachen; jeder Lauf ist auf vier Suchen; jede Anfrage mit zwei Suchen und fünf Ergebnisse insgesamt begrenzt.",
+    "hostedSearchUnsupported": "Die hostgestützte Suche ist in dieser Version nur für OpenRouter verfügbar.",
+    "hostedSearchModelUnsupported": "Dieses OpenRouter-Modell durchsucht das Web standardmäßig. RAVENBOT kann daher nicht garantieren, dass die Suche deaktiviert ist.",
     "title": "Einstellungen",
     "apiKeys": "API-Schlüssel",
     "apiKeysDesc": "Konfiguriere API-Schlüssel für Modellanbieter. Wenn verfügbar, wird der Systemschlüsselbund genutzt; sonst die lokale Datenbank.",
@@ -2094,7 +2101,9 @@
     "artifact": "Artefakt",
     "artifactTip": "Im Artefakt-Panel öffnen (Canvas)",
     "reasoning": "🧠 Überlegung",
-    "table": "Tabelle"
+    "table": "Tabelle",
+    "citationOpen": "Quelle {{number}} öffnen",
+    "citationTitle": "Quelle {{number}} öffnen: {{title}}"
   },
   "avatar": {
     "preview": "Agenten-Identitätsvorschau",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "Kritisch"
   },
   "tasks": {
+    "hostedSearch": "Hostgestützte Websuche verwenden",
+    "hostedSearchHint": "OpenRouter kann Suchgebühren verursachen. Diese Aufgabe ist auf vier Suchen; jede Anfrage mit zwei Suchen und fünf Ergebnisse insgesamt begrenzt.",
     "title": "Aufgaben",
     "subtitle": "Hintergrundarbeit, die Agenten in der Flotte eingereiht, ausgeführt oder abgeschlossen haben.",
     "empty": "Noch keine Aufgaben.",

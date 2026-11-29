@@ -6,7 +6,7 @@ use reqwest::Response;
 use serde_json::Value;
 
 use super::{citations, ModelError, ModelResponse, ToolCall, Usage};
-use ravenbot_core::{push_source_unique, Source};
+use ravenbot_core::{push_source_unique, CitationAnchor, Source};
 
 /// Pull reasoning tokens out of an OpenAI-shaped streaming delta.
 ///
@@ -70,6 +70,8 @@ pub struct StreamAccumulator {
     /// Complete native citations seen so far. Partial citation objects are
     /// handled by the provider extractor and never enter this collection.
     sources: Vec<Source>,
+    /// URL-citation candidates stay unresolved until final text/sources exist.
+    citation_anchors: Vec<citations::OpenAiCitationAnchor>,
 }
 
 #[derive(Default)]
@@ -93,6 +95,7 @@ impl StreamAccumulator {
             tools: std::collections::BTreeMap::new(),
             usage: None,
             sources: Vec::new(),
+            citation_anchors: Vec::new(),
         }
     }
 
@@ -151,10 +154,17 @@ impl StreamAccumulator {
     }
 
     pub fn set_usage(&mut self, input_tokens: u64, output_tokens: u64) {
-        self.usage = Some(Usage {
+        self.set_usage_details(Usage {
             input_tokens,
             output_tokens,
+            hosted_search_requests: 0,
+            hosted_search_cost: None,
         });
+    }
+
+    /// Replace usage with a provider-complete accounting payload.
+    pub fn set_usage_details(&mut self, usage: Usage) {
+        self.usage = Some(usage);
     }
 
     pub fn usage(&self) -> Option<&Usage> {
@@ -165,15 +175,28 @@ impl StreamAccumulator {
         &self.content
     }
 
-    /// Merge one provider payload's documented native citation shapes.
+    /// Merge one provider payload's documented native citation shapes and keep
+    /// any OpenAI-style URL-citation offsets for final resolution.
     pub fn push_citations(&mut self, value: &Value, provider: &str) {
         for source in citations::extract_citations(value, provider) {
             push_source_unique(&mut self.sources, source);
         }
+        self.citation_anchors
+            .extend(citations::extract_openai_citation_anchors(value));
     }
 
     pub fn sources(&self) -> &[Source] {
         &self.sources
+    }
+
+    /// Resolve a normalized anchor snapshot against the text/sources received so
+    /// far. Used both for successful completion and incomplete-stream errors.
+    pub fn citation_anchors(&self) -> Vec<CitationAnchor> {
+        citations::normalize_openai_citation_anchors(
+            self.content(),
+            self.sources(),
+            &self.citation_anchors,
+        )
     }
 
     /// Assemble the final `ModelResponse`
@@ -198,7 +221,14 @@ impl StreamAccumulator {
         let usage = self.usage.unwrap_or(Usage {
             input_tokens: 0,
             output_tokens: 0,
+            hosted_search_requests: 0,
+            hosted_search_cost: None,
         });
+        let citation_anchors = citations::normalize_openai_citation_anchors(
+            &self.content,
+            &self.sources,
+            &self.citation_anchors,
+        );
 
         ModelResponse {
             content: if self.content.is_empty() {
@@ -214,6 +244,7 @@ impl StreamAccumulator {
                 Some(self.reasoning)
             },
             sources: self.sources,
+            citation_anchors,
         }
     }
 }
@@ -229,6 +260,7 @@ pub fn preserve_stream_error(error: ModelError, accumulator: &StreamAccumulator)
     ModelError::IncompleteStream {
         partial: accumulator.content().to_string(),
         sources: accumulator.sources().to_vec(),
+        citation_anchors: accumulator.citation_anchors(),
     }
 }
 
@@ -422,7 +454,9 @@ mod tests {
                 "annotations": [{
                     "type": "url_citation",
                     "url": "https://example.com/partial",
-                    "title": "Partial"
+                    "title": "Partial",
+                    "start_index": 0,
+                    "end_index": 7
                 }]
             }),
             "openai",
@@ -430,9 +464,21 @@ mod tests {
         let error =
             preserve_stream_error(ModelError::Provider("connection reset".to_string()), &acc);
         match error {
-            ModelError::IncompleteStream { partial, sources } => {
+            ModelError::IncompleteStream {
+                partial,
+                sources,
+                citation_anchors,
+            } => {
                 assert_eq!(partial, "Partial answer");
                 assert_eq!(sources.len(), 1);
+                assert_eq!(
+                    citation_anchors,
+                    vec![CitationAnchor {
+                        source_index: 0,
+                        start: 0,
+                        end: 7,
+                    }]
+                );
             }
             other => panic!("unexpected error: {other}"),
         }

@@ -170,6 +170,8 @@ pub struct RunRow {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    /// Creation-time hosted web search snapshot (migration 086).
+    pub hosted_web_search: Option<i64>,
 }
 
 /// Audit entry as stored in the database

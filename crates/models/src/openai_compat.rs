@@ -230,6 +230,7 @@ impl OpenAiCompatibleProvider {
                 return Err(ModelError::IncompleteStream {
                     partial: acc.content().to_string(),
                     sources: acc.sources().to_vec(),
+                    citation_anchors: acc.citation_anchors(),
                 });
             }
             Ok(acc.finish())
@@ -264,18 +265,29 @@ impl OpenAiCompatibleProvider {
                 .map(|u| Usage {
                     input_tokens: u.prompt_tokens,
                     output_tokens: u.completion_tokens,
+                    ..Usage::default()
                 })
                 .unwrap_or(Usage {
                     input_tokens: 0,
                     output_tokens: 0,
+                    ..Usage::default()
                 });
 
+            let content = streaming::openai_content_text(choice.message.content.as_ref());
+            let sources = citations::extract_citations(&raw, &provider_name);
+            let citation_anchors = citations::normalize_openai_citation_anchors(
+                content.as_deref().unwrap_or(""),
+                &sources,
+                &citations::extract_openai_citation_anchors(&raw),
+            );
+
             Ok(ModelResponse {
-                content: streaming::openai_content_text(choice.message.content.as_ref()),
+                content,
                 tool_calls,
                 usage,
                 reasoning: None,
-                sources: citations::extract_citations(&raw, &provider_name),
+                sources,
+                citation_anchors,
             })
         }
     }
@@ -794,7 +806,9 @@ mod tests {
             .unwrap_err();
         server.await.unwrap();
         match error {
-            ModelError::IncompleteStream { partial, sources } => {
+            ModelError::IncompleteStream {
+                partial, sources, ..
+            } => {
                 assert_eq!(partial, "Partial");
                 assert_eq!(sources.len(), 1);
                 assert_eq!(sources[0].url, "https://example.com/partial");
@@ -830,7 +844,9 @@ mod tests {
             .unwrap_err();
         server.await.unwrap();
         match error {
-            ModelError::IncompleteStream { partial, sources } => {
+            ModelError::IncompleteStream {
+                partial, sources, ..
+            } => {
                 assert_eq!(partial, "Partial");
                 assert_eq!(sources.len(), 1);
                 assert_eq!(sources[0].url, "https://example.com/partial");

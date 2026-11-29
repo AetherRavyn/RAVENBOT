@@ -2249,6 +2249,7 @@ fn message_json(message: &ravenbot_core::Message) -> serde_json::Value {
 struct SendBody {
     content: String,
     reply_to_id: Option<Uuid>,
+    hosted_web_search: Option<bool>,
 }
 
 async fn send_message(
@@ -2299,6 +2300,7 @@ async fn send_message(
         .map_err(|error| ApiError::internal("insert message", error))?;
 
     let mut run = ravenbot_core::Run::new(thread.bot_id, thread_id);
+    run.hosted_web_search = body.hosted_web_search;
     RunQueries::insert(&state.pool, &run)
         .await
         .map_err(|error| ApiError::internal("insert run", error))?;

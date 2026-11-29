@@ -212,6 +212,8 @@
     "open": "Open image"
   },
   "thread": {
+    "hostedSearch": "Hosted search",
+    "hostedSearchHint": "Use OpenRouter's public web search for this run (may add charges; capped at four searches).",
     "threads": "Threads",
     "noThreads": "No threads yet",
     "welcome": "Start a conversation with {{name}}",
@@ -333,6 +335,11 @@
     "you": "You"
   },
   "settings": {
+    "hostedSearch": "Hosted web search",
+    "hostedSearchEnable": "Allow OpenRouter to search the public web for current sources",
+    "hostedSearchHint": "Search is off by default. OpenRouter may charge extra for searches; each run is capped at four searches; each request is capped at two searches and five total results.",
+    "hostedSearchUnsupported": "Hosted search is available only for OpenRouter in this version.",
+    "hostedSearchModelUnsupported": "This OpenRouter model searches the web by default, so RAVENBOT cannot guarantee search is off.",
     "title": "Settings",
     "apiKeys": "API Keys",
     "apiKeysDesc": "Configure API keys for model providers. Keys use your OS keychain when available, with a local-database fallback.",
@@ -2191,7 +2198,9 @@
     "artifact": "Artifact",
     "artifactTip": "Open in artifact panel (canvas)",
     "reasoning": "🧠 Reasoning",
-    "table": "Table"
+    "table": "Table",
+    "citationOpen": "Open source {{number}}",
+    "citationTitle": "Open source {{number}}: {{title}}"
   },
   "avatar": {
     "preview": "Agent Identity Preview",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "Critical"
   },
   "tasks": {
+    "hostedSearch": "Use hosted web search",
+    "hostedSearchHint": "OpenRouter may add search charges. This task is capped at four searches; each request is capped at two searches and five total results.",
     "title": "Tasks",
     "subtitle": "Background work agents queued, running or finished across the fleet.",
     "empty": "No tasks yet.",

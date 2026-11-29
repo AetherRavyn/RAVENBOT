@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeSources, sourceKey, validatedSourceUrl } from "./sources";
+import { normalizeSources, normalizeSourcesWithMap, openSource, sourceKey, validatedSourceUrl } from "./sources";
 
 describe("source normalization", () => {
   it("keeps bounded web sources in first-seen order and dedupes fragments", () => {
@@ -65,6 +65,14 @@ describe("source normalization", () => {
     expect(validatedSourceUrl(null)).toBeNull();
   });
 
+  it("never passes an unsafe URL to a custom source opener", async () => {
+    const opened: string[] = [];
+    expect(await openSource("javascript:alert(1)", (url) => { opened.push(url); })).toBe(false);
+    expect(opened).toEqual([]);
+    expect(await openSource("HTTPS://EXAMPLE.COM:443/a", (url) => { opened.push(url); })).toBe(true);
+    expect(opened).toEqual(["https://example.com/a"]);
+  });
+
   it("caps title, snippet and source count", () => {
     const sources = normalizeSources([
       { url: "https://example.com", title: "t".repeat(400), snippet: "s".repeat(1_200) },
@@ -73,5 +81,16 @@ describe("source normalization", () => {
     expect(sources).toHaveLength(10);
     expect(Array.from(sources[0].title).length).toBe(301);
     expect(Array.from(sources[0].snippet!).length).toBe(1_001);
+  });
+
+  it("still maps a retained source's duplicate after the display cap", () => {
+    const normalized = normalizeSourcesWithMap([
+      ...Array.from({ length: 10 }, (_, index) => ({ url: `https://example.com/${index}` })),
+      { url: "https://example.com/0#duplicate" },
+      { url: "https://example.com/beyond-cap" },
+    ]);
+    expect(normalized.sources).toHaveLength(10);
+    expect(normalized.sourceIndexMap.get(10)).toBe(0);
+    expect(normalized.sourceIndexMap.has(11)).toBe(false);
   });
 });

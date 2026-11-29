@@ -212,6 +212,8 @@
     "open": "打开图片"
   },
   "thread": {
+    "hostedSearch": "托管搜索",
+    "hostedSearchHint": "本次运行使用 OpenRouter 公共网页搜索（可能产生额外费用；最多搜索四次）。",
     "threads": "会话",
     "noThreads": "暂无会话",
     "welcome": "开始与 {{name}} 的对话",
@@ -333,6 +335,11 @@
     "you": "你"
   },
   "settings": {
+    "hostedSearch": "托管网页搜索",
+    "hostedSearchEnable": "允许 OpenRouter 在公共网页上搜索最新来源",
+    "hostedSearchHint": "搜索默认关闭。OpenRouter 可能会收取额外费用；每次运行最多搜索四次；每次搜索请求最多两次搜索和五个结果。",
+    "hostedSearchUnsupported": "此版本仅 OpenRouter 支持托管搜索。",
+    "hostedSearchModelUnsupported": "此 OpenRouter 模型默认会搜索网页，因此 RAVENBOT 无法保证搜索已关闭。",
     "title": "设置",
     "apiKeys": "API 密钥",
     "apiKeysDesc": "配置模型提供商的 API 密钥。可用时使用操作系统钥匙串，否则保存到本地数据库。",
@@ -2094,7 +2101,9 @@
     "artifact": "工件",
     "artifactTip": "在工件面板（画布）中打开",
     "reasoning": "🧠 推理",
-    "table": "表格"
+    "table": "表格",
+    "citationOpen": "打开来源 {{number}}",
+    "citationTitle": "打开来源 {{number}}：{{title}}"
   },
   "avatar": {
     "preview": "智能体身份预览",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "严重"
   },
   "tasks": {
+    "hostedSearch": "使用托管网页搜索",
+    "hostedSearchHint": "OpenRouter 可能会收取搜索费用。此任务最多搜索四次；每次搜索请求最多两次搜索和五个结果。",
     "title": "任务",
     "subtitle": "智能体在整个团队中排队、运行或完成的背景工作。",
     "empty": "暂无任务。",

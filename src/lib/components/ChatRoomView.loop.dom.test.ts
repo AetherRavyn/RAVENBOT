@@ -55,6 +55,7 @@ const messages = [
       type: "Text",
       text: "The team is on it.",
       sources: [{ url: "https://docs.example.com/office", title: "Office docs", provider: "openai" }],
+      citation_anchors: [{ source_index: 0, start: 0, end: 18 }],
     },
     // A persisted context estimate is what makes `hydrate()` run from the
     // transcript effect. Without untrack inside the store, the merge reads
@@ -145,6 +146,7 @@ describe("office conversation", () => {
     render(ChatRoomView, { props: { room, bots } });
     await waitFor(() => expect(document.body.textContent).toContain("docs.example.com"));
     expect(document.body.textContent).toContain("Sources (1)");
+    expect(document.body.querySelector('button[aria-label="Open source 1"]')).not.toBeNull();
   });
 
   it("routes live source snapshots only to an attributed office lane", async () => {
@@ -164,10 +166,12 @@ describe("office conversation", () => {
       bot_id: "bot-1",
       thread_id: "thread-1",
       sources: [{ url: "https://live.example.com/report", title: "Live report", provider: "openai" }],
+      citation_anchors: [{ source_index: 0, start: 0, end: 4 }],
     } });
     await waitFor(() => expect(document.body.textContent).toContain("live.example.com"));
     expect(document.body.textContent).not.toContain("unattributed.example.com");
     expect(document.body.textContent).toContain("Sources (1)");
+    expect(document.body.querySelector('button[aria-label="Open source 1"]')).not.toBeNull();
   });
 
   it("mounts and opens the office settings without an effect loop", async () => {

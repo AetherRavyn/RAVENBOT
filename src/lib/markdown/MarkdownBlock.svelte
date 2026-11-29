@@ -21,9 +21,16 @@
   import { lexInline, closesFinalTable } from "$lib/markdown/lex";
   import { tailInside } from "$lib/chat/reveal";
   import { safeHref } from "$lib/markdown/safeUrl";
+  import type { CitationAnchor } from "$lib/types";
+  import type { OpenSourceHandler, WebSource } from "$lib/sources";
 
   interface Props {
     token: Token;
+    /** Absolute UTF-16 start of this token in the Markdown body. */
+    sourceOffset?: number;
+    sources?: readonly WebSource[];
+    citation_anchors?: readonly CitationAnchor[];
+    onOpenSource?: OpenSourceHandler;
     /** This block is the one currently being written. */
     streaming?: boolean;
     /** Body characters that come after this block. */
@@ -31,7 +38,16 @@
     onOpenArtifact?: (code: string, lang: string) => void;
   }
 
-  let { token, streaming = false, after = 0, onOpenArtifact }: Props = $props();
+  let {
+    token,
+    sourceOffset,
+    sources = [],
+    citation_anchors = [],
+    streaming = false,
+    after = 0,
+    onOpenArtifact,
+    onOpenSource,
+  }: Props = $props();
 
   /** Clamp a heading depth to the six real levels. */
   function headingLevel(depth: number): 1 | 2 | 3 | 4 | 5 | 6 {
@@ -46,6 +62,31 @@
     return Array.isArray(nested) ? nested : [];
   }
 
+  function childrenRaw(children: readonly Token[]): string {
+    return children.map((child) => child.raw ?? "").join("");
+  }
+
+  /** Where a container's children start, or undefined when raw is not contiguous. */
+  function childSourceOffset(t: Token): number | undefined {
+    if (sourceOffset === undefined) return undefined;
+    const raw = childrenRaw(inner(t));
+    if (!raw) return sourceOffset;
+    const index = t.raw.indexOf(raw);
+    return index < 0 ? undefined : sourceOffset + index;
+  }
+
+  /** Where a list item's child tokens start inside the list's source. */
+  function listItemSourceOffset(list: Tokens.List, index: number): number | undefined {
+    if (sourceOffset === undefined) return undefined;
+    let itemStart = sourceOffset;
+    for (let i = 0; i < index; i += 1) itemStart += list.items[i]?.raw?.length ?? 0;
+    const item = list.items[index];
+    const raw = childrenRaw(item?.tokens ?? []);
+    if (!item || !raw) return undefined;
+    const local = item.raw.indexOf(raw);
+    return local < 0 ? undefined : itemStart + local;
+  }
+
   /** Where a container's children start, so they can measure their own offsets. */
   function childAfter(t: Token): number {
     return tailInside(t.raw, inner(t), after) ?? after;
@@ -55,11 +96,12 @@
   // A note on comments in this file, since the fix is not obvious. An HTML
   // comment in a Svelte template is a *node*. Inside a rendered branch that
   // makes the whitespace around it significant, so Svelte emits it as a real
-  // text node and the message gains a space between every inline element —
+  // space text node and the message gains a space between every inline element —
   // `**bold**` rendering as "bold ", and copied text carrying the extra space.
   // Svelte has no comment form that leaves nothing behind (`{/* */}` is a parse
   // error), so the explanations for the branches live here, in the script,
   // rather than in the markup.
+  //
 
   // The `space` and `def` branch below is empty on purpose. Those are the blank
   // lines between blocks and the link reference definitions: structure the lexer
@@ -84,24 +126,28 @@
 {:else if token.type === "heading"}
   {@const level = headingLevel((token as Tokens.Heading).depth)}
   {#if level === 1}
-    <h1 data-level="1"><MarkdownInline tokens={(token as Tokens.Heading).tokens} after={childAfter(token)} streaming={streaming} {onOpenArtifact} /></h1>
+    <h1 data-level="1"><MarkdownInline tokens={(token as Tokens.Heading).tokens} sourceOffset={childSourceOffset(token)} after={childAfter(token)} streaming={streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} /></h1>
   {:else if level === 2}
-    <h2 data-level="2"><MarkdownInline tokens={(token as Tokens.Heading).tokens} after={childAfter(token)} streaming={streaming} {onOpenArtifact} /></h2>
+    <h2 data-level="2"><MarkdownInline tokens={(token as Tokens.Heading).tokens} sourceOffset={childSourceOffset(token)} after={childAfter(token)} streaming={streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} /></h2>
   {:else if level === 3}
-    <h3 data-level="3"><MarkdownInline tokens={(token as Tokens.Heading).tokens} after={childAfter(token)} streaming={streaming} {onOpenArtifact} /></h3>
+    <h3 data-level="3"><MarkdownInline tokens={(token as Tokens.Heading).tokens} sourceOffset={childSourceOffset(token)} after={childAfter(token)} streaming={streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} /></h3>
   {:else if level === 4}
-    <h4 data-level="4"><MarkdownInline tokens={(token as Tokens.Heading).tokens} after={childAfter(token)} streaming={streaming} {onOpenArtifact} /></h4>
+    <h4 data-level="4"><MarkdownInline tokens={(token as Tokens.Heading).tokens} sourceOffset={childSourceOffset(token)} after={childAfter(token)} streaming={streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} /></h4>
   {:else if level === 5}
-    <h5 data-level="5"><MarkdownInline tokens={(token as Tokens.Heading).tokens} after={childAfter(token)} streaming={streaming} {onOpenArtifact} /></h5>
+    <h5 data-level="5"><MarkdownInline tokens={(token as Tokens.Heading).tokens} sourceOffset={childSourceOffset(token)} after={childAfter(token)} streaming={streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} /></h5>
   {:else}
-    <h6 data-level="6"><MarkdownInline tokens={(token as Tokens.Heading).tokens} after={childAfter(token)} streaming={streaming} {onOpenArtifact} /></h6>
+    <h6 data-level="6"><MarkdownInline tokens={(token as Tokens.Heading).tokens} sourceOffset={childSourceOffset(token)} after={childAfter(token)} streaming={streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} /></h6>
   {/if}
 {:else if token.type === "paragraph"}
   <p>
     <MarkdownInline
       tokens={(token as Tokens.Paragraph).tokens}
+      sourceOffset={childSourceOffset(token)}
       after={childAfter(token)}
       {streaming}
+      {sources}
+      {citation_anchors}
+      {onOpenSource}
       {onOpenArtifact}
     />
   </p>
@@ -109,22 +155,27 @@
   {#if (token as Tokens.Text).tokens}
     <MarkdownInline
       tokens={(token as Tokens.Text).tokens!}
+      sourceOffset={childSourceOffset(token)}
       after={childAfter(token)}
       {streaming}
+      {sources}
+      {citation_anchors}
+      {onOpenSource}
       {onOpenArtifact}
     />
   {:else}
-    <MarkdownInline inlineSource={(token as Tokens.Text).text} after={after} {streaming} {onOpenArtifact} />
+    <MarkdownInline inlineSource={(token as Tokens.Text).text} sourceOffset={sourceOffset} after={after} {streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} />
   {/if}
 {:else if token.type === "blockquote"}
   <blockquote>
-    <MarkdownTokens tokens={inner(token)} streaming={childStreaming} {onOpenArtifact} />
+    <MarkdownTokens tokens={inner(token)} sourceOffset={childSourceOffset(token)} streaming={childStreaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} />
   </blockquote>
 {:else if token.type === "list"}
   {@const list = token as Tokens.List}
   {#if list.ordered}
     <ol start={list.start === "" ? undefined : list.start}>
       {#each list.items as item, i (i)}
+        {@const itemOffset = listItemSourceOffset(list, i)}
         <li class={item.task ? "md-task" : undefined}>
           {#if item.task}
             <input type="checkbox" checked={item.checked === true} disabled aria-label={item.text} />
@@ -132,7 +183,11 @@
           {#if item.tokens.some((c) => c.type !== "checkbox")}
             <MarkdownTokens
               tokens={item.tokens ?? []}
+              sourceOffset={itemOffset}
               streaming={childStreaming && i === list.items.length - 1}
+              {sources}
+              {citation_anchors}
+              {onOpenSource}
               {onOpenArtifact}
             />
           {:else}
@@ -144,6 +199,7 @@
   {:else}
     <ul>
       {#each list.items as item, i (i)}
+        {@const itemOffset = listItemSourceOffset(list, i)}
         <li class={item.task ? "md-task" : undefined}>
           {#if item.task}
             <input type="checkbox" checked={item.checked === true} disabled aria-label={item.text} />
@@ -151,7 +207,11 @@
           {#if item.tokens.some((c) => c.type !== "checkbox")}
             <MarkdownTokens
               tokens={item.tokens ?? []}
+              sourceOffset={itemOffset}
               streaming={childStreaming && i === list.items.length - 1}
+              {sources}
+              {citation_anchors}
+              {onOpenSource}
               {onOpenArtifact}
             />
           {:else}
@@ -183,7 +243,7 @@
 {:else if token.type === "mathBlock"}
   <MathBlock latex={(token as any).text} displayMode={true} />
 {:else if token.type === "table"}
-  <MarkdownTable table={token as Tokens.Table} {streaming} {onOpenArtifact} />
+  <MarkdownTable table={token as Tokens.Table} {streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} />
 {:else if token.type === "hr"}
   <hr />
 {:else if token.type === "html"}
@@ -191,5 +251,5 @@
 {:else if token.type === "br"}
   <br />
 {:else}
-  <MarkdownInline inlineSource={token.raw} {after} {streaming} {onOpenArtifact} />
+  <MarkdownInline inlineSource={token.raw} sourceOffset={sourceOffset} {after} {streaming} {sources} {citation_anchors} {onOpenSource} {onOpenArtifact} />
 {/if}

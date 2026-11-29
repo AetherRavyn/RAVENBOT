@@ -82,6 +82,7 @@ describe("decodeMessages", () => {
         type: "Text",
         text: "Here is the result.",
         sources: [{ url: "https://example.com/docs", title: "Example", provider: "openai" }],
+        citation_anchors: [{ source_index: 0, start: 0, end: 4 }],
         reasoning: "checked the docs",
         tools: [
           {
@@ -146,12 +147,18 @@ describe("decodeMessages", () => {
           { url: "https://example.com/safe", title: "Safe" },
           null,
         ],
+        citation_anchors: [
+          { source_index: 0, start: 0, end: 3 },
+          { source_index: 1, start: 0, end: 6 },
+          { source_index: 99, start: 0, end: 6 },
+        ],
       },
     }]);
     expect(message.content).toEqual({
       type: "Text",
       text: "Answer",
       sources: [{ url: "https://example.com/safe", title: "Safe" }],
+      citation_anchors: [{ source_index: 0, start: 0, end: 6 }],
     });
   });
 

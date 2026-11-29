@@ -2,6 +2,8 @@
   import { untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { t } from "$lib/i18n";
+  import { supportsExplicitHostedSearch } from "$lib/hostedSearch";
+  import { sessionRole } from "$lib/sessionRole.svelte";
   import SimpleSelect from "$lib/components/SimpleSelect.svelte";
   import * as Dialog from "$lib/components/ui/dialog";
   import * as Tabs from "$lib/components/ui/tabs";
@@ -27,6 +29,7 @@
     Bot,
     Brain,
     Cpu,
+    Globe,
     Sliders,
     FileCode,
     Trash2,
@@ -77,6 +80,14 @@
   // Voice & auto-read (per-bot TTS voice)
   let voiceId = $state("default");
   let autoRead = $state(false);
+  let hostedSearch = $state(false);
+  const hostedSearchProviderSupported = $derived(modelProvider.toLowerCase() === "openrouter");
+  const hostedSearchSupported = $derived(
+    supportsExplicitHostedSearch(modelProvider, modelId),
+  );
+  $effect(() => {
+    if (!hostedSearchSupported) hostedSearch = false;
+  });
   let ttsVoices = $state<{ id: string; name: string; provider: string }[]>([]);
   let ttsInfo = $state<{ engine: string; multi_voice: boolean } | null>(null);
   // Host computer control (off by default; blocked on Wayland).
@@ -411,6 +422,7 @@
         sandbox_tier: sandboxTier,
         voice_id: voiceId === "default" ? null : voiceId,
         auto_read: autoRead,
+        hosted_web_search: hostedSearchSupported && hostedSearch,
         host_control: hostControl,
         working_folder: workingFolder.trim() || null,
       },
@@ -506,7 +518,7 @@
       modelProvider, modelId, temperature, maxTokens,
       customPrompt, isOrchestrator, approvalMode,
       fallbackProvider, maxToolRounds, sandboxTier,
-      voiceId, autoRead, hostControl, workingFolder,
+      voiceId, autoRead, hostedSearch, hostControl, workingFolder,
       narrowing, capabilityToggles, fsPaths, netDomains,
     }),
   );
@@ -523,8 +535,12 @@
       description = bot.description || "";
       avatarUrl = bot.avatar_url || null;
       avatarStyle = bot.avatar_style || DEFAULT_AVATAR_STYLE;
-      modelProvider = bot.config?.model_provider || globalDefault?.provider || "ollama";
-      modelId = bot.config?.model_id || (bot.config?.model_provider ? "" : globalDefault?.model) || "";
+      const provider = bot.config?.model_provider || globalDefault?.provider || "ollama";
+      const model = bot.config?.model_id || (bot.config?.model_provider ? "" : globalDefault?.model) || "";
+      modelProvider = provider;
+      modelId = model;
+      hostedSearch = supportsExplicitHostedSearch(provider, model)
+        && Boolean(bot.config?.hosted_web_search);
       temperature = bot.config?.temperature ?? 0.7;
       maxTokens = bot.config?.max_tokens || 4096;
       customPrompt = bot.config?.custom_prompt || "";
@@ -709,6 +725,29 @@
                   <span>{currentModelFacts}</span>
                 </p>
               {/if}
+            </div>
+
+            <!-- Explicit provider-hosted web search -->
+            <div class="space-y-2 p-3.5 rounded-2xl bg-[var(--surface-1)]/80 border border-[var(--hairline)]">
+              <Label class="text-xs font-bold text-[var(--text-secondary)] flex items-center gap-1.5">
+                <Globe class="size-3.5 text-[var(--brand-text)]" /> {t("settings.hostedSearch")}
+              </Label>
+              <label class="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  bind:checked={hostedSearch}
+                  disabled={!hostedSearchSupported || sessionRole.role !== "owner"}
+                  class="accent-[var(--brand)] disabled:cursor-not-allowed"
+                />
+                {t("settings.hostedSearchEnable")}
+              </label>
+              <p class="text-[11px] leading-4 text-[var(--text-muted)]">
+                {hostedSearchSupported
+                  ? t("settings.hostedSearchHint")
+                  : hostedSearchProviderSupported
+                    ? t("settings.hostedSearchModelUnsupported")
+                    : t("settings.hostedSearchUnsupported")}
+              </p>
             </div>
 
             <!-- Voice & auto-read (per-bot TTS voice) -->

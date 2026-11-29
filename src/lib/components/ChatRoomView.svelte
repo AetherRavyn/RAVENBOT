@@ -103,7 +103,9 @@
   import { persistedContextUsage } from "$lib/chat/contextPersistence";
   import ImageGallery from "$lib/components/chat/ImageGallery.svelte";
   import SourceChips from "$lib/components/chat/SourceChips.svelte";
-  import { normalizeSources, type WebSource } from "$lib/sources";
+  import { normalizeSources, normalizeSourcesWithMap, type WebSource } from "$lib/sources";
+  import { resolveCitationAnchors } from "$lib/citations";
+  import type { CitationAnchor } from "$lib/types";
   import { decodeMessages } from "$lib/ipc/decode";
   import FileAttachmentCard from "$lib/components/chat/FileAttachmentCard.svelte";
   import MarkdownRenderer from "$lib/components/MarkdownRenderer.svelte";
@@ -662,6 +664,7 @@
   }
   let lanes = $state<Record<string, Lane>>({});
   let laneSources = $state<Record<string, WebSource[]>>({});
+  let laneCitationAnchors = $state<Record<string, CitationAnchor[]>>({});
   let laneImages = $state<Record<string, { name: string; data_url: string }[]>>({});
   // Current tool each agent is running (live)
   let agentTool = $state<Record<string, string>>({});
@@ -832,7 +835,7 @@
       commitTimer = undefined;
     }
     lanes = {};
-    laneSources = {};
+    laneSources = {}; laneCitationAnchors = {};
     laneImages = {};
     agentStatus = {};
     agentTool = {};
@@ -854,7 +857,7 @@
     commitTimer = window.setTimeout(() => {
       commitTimer = undefined;
       lanes = {};
-      laneSources = {};
+      laneSources = {}; laneCitationAnchors = {};
       laneImages = {};
       agentTool = {};
       agentStatus = {};
@@ -1072,7 +1075,7 @@
         const active = await invoke<boolean>("get_office_active", { chatroomId: room.id });
         if (active) return;
         lanes = {};
-        laneSources = {};
+        laneSources = {}; laneCitationAnchors = {};
         laneImages = {};
         agentTool = {};
         agentStatus = {};
@@ -1713,9 +1716,17 @@
           if (!botId) return;
           if (tid) botToThread.set(botId, tid);
           const key = threadToNode.get(tid) || `bot:${botId}`;
-          const next = normalizeSources(p.sources);
-          if (next.length > 0) {
-            laneSources = { ...laneSources, [key]: next };
+          const normalized = normalizeSourcesWithMap(p.sources);
+          if (normalized.sources.length > 0) {
+            laneSources = { ...laneSources, [key]: normalized.sources };
+            laneCitationAnchors = {
+              ...laneCitationAnchors,
+              [key]: resolveCitationAnchors(
+                p.citation_anchors,
+                lanes[key]?.text || "",
+                normalized.sourceIndexMap,
+              ),
+            };
             scrollToBottom();
           }
         } else if (kind === "image") {
@@ -1770,6 +1781,7 @@
           // A new model round begins: KEEP the finished round's text as a
           // progress note instead of wiping it.
           const key = threadToNode.get(tid) || `bot:${p.bot_id}`;
+          laneCitationAnchors = { ...laneCitationAnchors, [key]: [] };
           const cur = lanes[key];
           if (!cur) return;
           const note = cur.text.trim();
@@ -2916,6 +2928,9 @@
           {@const messageMedia = messageAttachments.filter((a: any) => !a.is_image && /^(audio|video)\//i.test(a.mime_type || ""))}
           {@const messageDocs = messageAttachments.filter((a: any) => !a.is_image && !/^(audio|video)\//i.test(a.mime_type || ""))}
           {@const messageSources = normalizeSources(msg.content?.sources)}
+          {@const messageCitationAnchors = Array.isArray(msg.content?.citation_anchors)
+            ? msg.content.citation_anchors
+            : []}
 
           {#snippet messageAttachmentsBlock()}
             {#if messageImages.length}
@@ -3005,6 +3020,8 @@
               ? (emoji) => void reactToMessage(msg, emoji)
               : undefined}
             text={rawText}
+            sources={messageSources}
+            citation_anchors={messageCitationAnchors}
             onOpenArtifact={(code, lang) => {
               artifactStore.open(makeArtifact(code, lang));
               sidePanel.select("artifacts", sidePanel.scope());
@@ -3173,6 +3190,8 @@
                 <ChatMessageRow
                   isUser={false}
                   text={reveal.body}
+                  sources={laneSources[key] || []}
+                  citation_anchors={laneCitationAnchors[key] || []}
                   streamTail={reveal.tail}
                   grouped={false}
                   showMeta={false}

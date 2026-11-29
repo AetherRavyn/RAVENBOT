@@ -12,7 +12,8 @@
   import MarkdownRenderer from "$lib/components/MarkdownRenderer.svelte";
   import ReasoningPanel from "$lib/components/ReasoningPanel.svelte";
   import TurnTrace from "$lib/components/chat/TurnTrace.svelte";
-  import type { ToolTrace, TraceSpan } from "$lib/types";
+  import type { CitationAnchor, ToolTrace, TraceSpan } from "$lib/types";
+  import type { OpenSourceHandler, WebSource } from "$lib/sources";
   import RavenAvatar from "$lib/components/RavenAvatar.svelte";
   import type { AvatarMood } from "$lib/avatar";
   import { entrance } from "$lib/chat/entrance";
@@ -22,6 +23,10 @@
     isUser: boolean;
     /** Plain text for user rows; markdown source for agent rows. */
     text: string;
+    /** Final normalized sources and their inline citation ranges. */
+    sources?: readonly WebSource[];
+    citation_anchors?: readonly CitationAnchor[];
+    onOpenSource?: OpenSourceHandler;
     /** Streaming: newest revealed word, shown with the OpenBot blur-in tail. */
     streamTail?: string;
     /** Pre-formatted timestamp for the meta line (empty hides the line). */
@@ -104,6 +109,8 @@
   let {
     isUser,
     text,
+    sources = [],
+    citation_anchors = [],
     streamTail = "",
     time = "",
     pending = false,
@@ -139,6 +146,7 @@
     belowBubble,
     userExtras,
     onOpenArtifact,
+    onOpenSource,
   }: Props = $props();
 
   // A very long agent report is a document, not a chat bubble. Collapse it to
@@ -309,7 +317,14 @@
               class="message-body"
               class:message-body--collapsed={collapsible && !expanded}
             >
-              <MarkdownRenderer content={text} streamTail={streamTail} {onOpenArtifact} />
+              <MarkdownRenderer
+                content={text}
+                {sources}
+                {citation_anchors}
+                {onOpenSource}
+                streamTail={streamTail}
+                {onOpenArtifact}
+              />
             </div>
             {#if collapsible}
               <button

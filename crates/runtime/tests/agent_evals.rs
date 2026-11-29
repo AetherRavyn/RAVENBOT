@@ -43,9 +43,14 @@ impl ScriptedProvider {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 5,
+
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
             },
             reasoning: None,
             sources: Vec::new(),
+
+            citation_anchors: Vec::new(),
         })
     }
 }
@@ -98,6 +103,7 @@ impl ModelProviderTrait for ScriptedProvider {
                 Err(ModelError::IncompleteStream {
                     partial: partial.to_string(),
                     sources: Vec::new(),
+                    citation_anchors: Vec::new(),
                 })
             }
         }

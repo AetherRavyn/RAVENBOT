@@ -51,6 +51,8 @@
     mentionIndex?: number;
 
     deepSearchActive?: boolean;
+    hostedSearchAvailable?: boolean;
+    hostedSearchActive?: boolean;
     thinkActive?: boolean;
     tempActive?: boolean;
     isListening?: boolean;
@@ -76,6 +78,7 @@
     onMentionPick: (item: MentionItem) => void;
     onCancelEdit: () => void;
     onToggleDeepSearch: () => void;
+    onToggleHostedSearch: () => void;
     onToggleThink: () => void;
     onOpenGoal: () => void;
     onAttachFile: () => void;
@@ -103,6 +106,8 @@
     mentionItems = [],
     mentionIndex = 0,
     deepSearchActive = false,
+    hostedSearchAvailable = false,
+    hostedSearchActive = false,
     thinkActive = false,
     tempActive = false,
     isListening = false,
@@ -125,6 +130,7 @@
     onMentionPick,
     onCancelEdit,
     onToggleDeepSearch,
+    onToggleHostedSearch,
     onToggleThink,
     onOpenGoal,
     onAttachFile,
@@ -277,6 +283,21 @@
           <Globe class="size-3" />
           <span>DeepSearch</span>
         </button>
+
+        {#if hostedSearchAvailable}
+          <button
+            type="button"
+            class="h-7 px-2.5 rounded-lg border text-[11px] font-mono flex items-center gap-1.5 transition-all cursor-pointer {hostedSearchActive
+              ? 'bg-[var(--brand-soft)] text-[var(--brand-text)] border-[var(--brand)]/50 '
+              : 'border-[var(--hairline)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-3)]'}"
+            onclick={() => onToggleHostedSearch()}
+            aria-pressed={hostedSearchActive}
+            title={t("thread.hostedSearchHint")}
+          >
+            <Globe class="size-3" />
+            <span>{t("thread.hostedSearch")}</span>
+          </button>
+        {/if}
 
         <button
           type="button"

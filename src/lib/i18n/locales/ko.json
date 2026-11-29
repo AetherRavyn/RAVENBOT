@@ -212,6 +212,8 @@
     "open": "이미지 열기"
   },
   "thread": {
+    "hostedSearch": "호스트 검색",
+    "hostedSearchHint": "이 실행에 OpenRouter 공개 웹 검색을 사용합니다(요금이 추가될 수 있으며 최대 검색 4회).",
     "threads": "대화",
     "noThreads": "아직 대화가 없어요",
     "welcome": "{{name}}님과 대화를 시작해 보세요",
@@ -333,6 +335,11 @@
     "you": "나"
   },
   "settings": {
+    "hostedSearch": "호스트형 웹 검색",
+    "hostedSearchEnable": "OpenRouter가 공개 웹에서 최신 출처를 검색하도록 허용",
+    "hostedSearchHint": "검색은 기본적으로 꺼져 있습니다. OpenRouter가 추가 요금을 부과할 수 있으며, 각 실행은 검색 4회, 각 요청은 검색 2회와 총 결과 5개로 제한됩니다.",
+    "hostedSearchUnsupported": "이 버전에서는 호스트형 검색을 OpenRouter에서만 사용할 수 있습니다.",
+    "hostedSearchModelUnsupported": "이 OpenRouter 모델은 기본적으로 웹 검색을 수행하므로 RAVENBOT은 검색이 꺼져 있다고 보장할 수 없습니다.",
     "title": "설정",
     "apiKeys": "API 키",
     "apiKeysDesc": "모델 제공자의 API 키를 설정해요. 키는 가능하면 OS 키체인에 저장되고, 그렇지 않으면 로컬 데이터베이스에 보관돼요.",
@@ -2191,7 +2198,9 @@
     "artifact": "아티팩트",
     "artifactTip": "아티팩트 패널에서 열기 (캔버스)",
     "reasoning": "🧠 추론",
-    "table": "표"
+    "table": "표",
+    "citationOpen": "출처 {{number}} 열기",
+    "citationTitle": "출처 {{number}} 열기: {{title}}"
   },
   "avatar": {
     "preview": "에이전트 정체성 미리보기",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "심각"
   },
   "tasks": {
+    "hostedSearch": "호스트형 웹 검색 사용",
+    "hostedSearchHint": "OpenRouter가 검색 요금을 추가할 수 있습니다. 이 작업은 검색 4회, 각 요청은 검색 2회와 총 결과 5개로 제한됩니다.",
     "title": "작업",
     "subtitle": "에이전트가 대기열에 넣고 실행하거나 완료한 백그라운드 작업입니다.",
     "empty": "아직 작업이 없습니다.",

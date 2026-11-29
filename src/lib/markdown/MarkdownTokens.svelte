@@ -22,9 +22,16 @@
   import MarkdownBlock from "./MarkdownBlock.svelte";
   import { stableStreamTokens, streamingBlockIndex } from "$lib/markdown/lex";
   import { tailOffsets } from "$lib/chat/reveal";
+  import type { CitationAnchor } from "$lib/types";
+  import type { OpenSourceHandler, WebSource } from "$lib/sources";
 
   interface Props {
     tokens: Token[];
+    /** Absolute UTF-16 start of this token group in the Markdown body. */
+    sourceOffset?: number;
+    sources?: readonly WebSource[];
+    citation_anchors?: readonly CitationAnchor[];
+    onOpenSource?: OpenSourceHandler;
     /**
      * The *body* is still being written.
      *
@@ -42,10 +49,14 @@
 
   let {
     tokens,
+    sourceOffset,
+    sources = [],
+    citation_anchors = [],
     streaming = false,
     trailChars = 0,
     class: customClass = "",
     onOpenArtifact,
+    onOpenSource,
   }: Props = $props();
 
   /**
@@ -66,6 +77,16 @@
       rest += lengths[i];
     }
     return tailOffsets(lengths, tokens.length ? after[tokens.length - 1] : undefined, trailChars);
+  });
+
+  /** Source starts are cumulative even when no streaming trail is active. */
+  const sourceOffsets = $derived.by(() => {
+    let cursor = sourceOffset;
+    return tokens.map((token) => {
+      const start = cursor;
+      if (cursor !== undefined) cursor += token.raw?.length ?? 0;
+      return start;
+    });
   });
 
   /**
@@ -94,8 +115,12 @@
   {#each rendered as item, i (item.key)}
     <MarkdownBlock
       token={item.token}
+      sourceOffset={sourceOffsets[i]}
       streaming={item.streaming}
       after={offsets[i]}
+      {sources}
+      {citation_anchors}
+      {onOpenSource}
       {onOpenArtifact}
     />
   {/each}

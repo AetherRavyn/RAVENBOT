@@ -38,6 +38,7 @@ function task(id: string, state: AgentTaskState): AgentTask {
     depth: 1,
     auto_allow: false,
     approval_policy: null,
+    hosted_web_search: null,
     result: state === "completed" ? "done" : null,
     error: state === "failed" ? "provider exploded" : null,
     created_at: "2026-11-28T10:00:00Z",
@@ -146,6 +147,7 @@ describe("agentTasks store", () => {
       instruction: "Read the migration.",
       expectedResult: "",
       resources: [],
+      hostedWebSearch: true,
     };
 
     expect(await agentTasks.create(input)).toEqual(created);
@@ -156,6 +158,7 @@ describe("agentTasks store", () => {
       instruction: "Read the migration.",
       expectedResult: "",
       resources: [],
+      hostedWebSearch: true,
     });
     expect(agentTasks.items.map((item) => item.id)).toEqual(["new"]);
     expect(agentTasks.activeCount).toBe(1);

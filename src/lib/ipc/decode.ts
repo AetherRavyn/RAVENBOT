@@ -12,7 +12,8 @@
  * or attention item with no usable `id` is dropped, because every consumer
  * keys on it and an unusable entry would poison lists and notifications.
  */
-import { normalizeSources } from "$lib/sources";
+import { normalizeSourcesWithMap } from "$lib/sources";
+import { resolveCitationAnchors } from "$lib/citations";
 import type {
   Attachment,
   AttentionItem,
@@ -234,8 +235,14 @@ function textContent(body: string, row?: JsonRecord): TextContent {
   const content: TextContent = { type: "Text", text: body };
   if (!row) return content;
 
-  const sources = normalizeSources(row.sources);
-  if (sources.length > 0) content.sources = sources;
+  const normalized = normalizeSourcesWithMap(row.sources);
+  if (normalized.sources.length > 0) content.sources = normalized.sources;
+  const citationAnchors = resolveCitationAnchors(
+    row.citation_anchors,
+    body,
+    normalized.sourceIndexMap,
+  );
+  if (citationAnchors.length > 0) content.citation_anchors = citationAnchors;
   if (typeof row.reasoning === "string") content.reasoning = row.reasoning;
 
   const tools = decodeToolTraces(row.tools);

@@ -152,6 +152,9 @@ pub struct AgentTask {
     pub auto_allow: bool,
     /// `allow_all` or `review`; `None` inherits the target's mode.
     pub approval_policy: Option<String>,
+    /// Creation-time hosted web search policy; `None` for legacy tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_web_search: Option<bool>,
     /// Internal hash of a human request's client-supplied fields. Used to make
     /// idempotent retries response-idempotent without exposing it over IPC.
     #[serde(skip)]
@@ -552,9 +555,8 @@ mod tests {
         assert!(serde_json::to_string(&payload).unwrap().len() < MAX_EVENT_PAYLOAD_BYTES);
     }
 
-    #[test]
-    fn a_task_prompt_carries_the_contract_but_not_hidden_state() {
-        let task = AgentTask {
+    fn task_fixture() -> AgentTask {
+        AgentTask {
             id: Uuid::new_v4(),
             owner_bot_id: Uuid::new_v4(),
             target_bot_id: Uuid::new_v4(),
@@ -577,6 +579,7 @@ mod tests {
             depth: 1,
             auto_allow: false,
             approval_policy: None,
+            hosted_web_search: None,
             request_fingerprint: None,
             result: None,
             error: None,
@@ -584,7 +587,32 @@ mod tests {
             started_at: None,
             completed_at: None,
             updated_at: Utc::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn legacy_tasks_decode_without_a_hosted_web_search_snapshot() {
+        let task = task_fixture();
+        let legacy = serde_json::to_value(&task).expect("legacy task");
+        assert!(legacy.get("hosted_web_search").is_none());
+
+        let restored: AgentTask = serde_json::from_value(legacy).expect("legacy task round trip");
+        assert_eq!(restored.hosted_web_search, None);
+
+        for enabled in [false, true] {
+            let mut task = task.clone();
+            task.hosted_web_search = Some(enabled);
+            let value = serde_json::to_value(&task).expect("search policy");
+            assert_eq!(value["hosted_web_search"], enabled);
+            let restored: AgentTask =
+                serde_json::from_value(value).expect("search policy round trip");
+            assert_eq!(restored.hosted_web_search, Some(enabled));
+        }
+    }
+
+    #[test]
+    fn a_task_prompt_carries_the_contract_but_not_hidden_state() {
+        let task = task_fixture();
         let prompt = task.prompt("The Raven");
         assert!(prompt.contains("Background task from The Raven"));
         assert!(prompt.contains("Check the rollback path."));

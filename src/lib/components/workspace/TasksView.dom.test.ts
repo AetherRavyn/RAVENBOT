@@ -42,6 +42,7 @@ function task(id: string, state: AgentTaskState, overrides: Partial<AgentTask> =
     depth: 1,
     auto_allow: false,
     approval_policy: null,
+    hosted_web_search: null,
     result: state === "completed" ? "The error is in worker.rs:42." : null,
     error: state === "failed" ? "provider exploded" : null,
     created_at: "2026-11-28T10:00:00Z",

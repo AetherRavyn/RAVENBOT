@@ -6317,6 +6317,7 @@ async fn create_agent_task(
     instruction: String,
     expected_result: String,
     resources: Option<Vec<String>>,
+    hosted_web_search: Option<bool>,
 ) -> Result<ravenbot_core::agent_task::AgentTask, String> {
     if state.role == "viewer" {
         return Err("viewers cannot start tasks".to_string());
@@ -6338,6 +6339,7 @@ async fn create_agent_task(
         &instruction,
         &expected_result,
         resources.as_deref().unwrap_or_default(),
+        hosted_web_search,
     )
     .await?;
     agent_tasks::emit_changed(&HostEvents::Tauri(app), &task);
@@ -6561,8 +6563,56 @@ async fn get_usage_summary(
     }))
 }
 
+/// Keep the workspace-wide paid-search default owner-controlled. Non-owners may
+/// save unrelated bot edits only when their form carries the current default; a
+/// stale value is rejected rather than overwriting the owner's choice.
+fn preserve_hosted_search_default(role: &str, mut bot: Bot, existing: &Bot) -> Result<Bot, String> {
+    if role != "owner" && bot.config.hosted_web_search != existing.config.hosted_web_search {
+        return Err(
+            "Only the workspace owner can change the hosted web search default.".to_string(),
+        );
+    }
+    if role != "owner" {
+        bot.config.hosted_web_search = existing.config.hosted_web_search;
+    }
+    Ok(bot)
+}
+
+/// Every interactive run-start path is owner/operator only. Rejecting viewers
+/// before any mutation also removes the policy-change race between authorizing
+/// an omitted override and resolving the bot default later.
+fn ensure_can_start_run(role: &str) -> Result<(), String> {
+    if role == "viewer" {
+        return Err("Viewers cannot start runs.".to_string());
+    }
+    Ok(())
+}
+
+fn ensure_owner(role: &str, action: &str) -> Result<(), String> {
+    if role != "owner" {
+        return Err(format!("Only the workspace owner can {action}."));
+    }
+    Ok(())
+}
+
+fn duplicated_hosted_search_default(role: &str, source_default: bool) -> Result<bool, String> {
+    if role == "viewer" {
+        return Err("Viewers cannot duplicate bots.".to_string());
+    }
+    Ok(role == "owner" && source_default)
+}
+
 #[tauri::command]
 async fn update_bot(state: State<'_, AppState>, bot: Bot) -> Result<(), String> {
+    let bot = if state.role == "owner" {
+        bot
+    } else {
+        let existing = ravenbot_db::queries::BotQueries::get(state.db.pool(), bot.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Bot not found".to_string())?;
+        preserve_hosted_search_default(&state.role, bot, &existing)?
+    };
     ravenbot_db::queries::BotQueries::update(state.db.pool(), &bot)
         .await
         .map_err(|e| e.to_string())
@@ -6729,6 +6779,8 @@ async fn duplicate_bot(state: State<'_, AppState>, bot_id: Uuid) -> Result<Bot, 
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Bot not found".to_string())?;
     let mut bot = source.clone();
+    bot.config.hosted_web_search =
+        duplicated_hosted_search_default(&state.role, source.config.hosted_web_search)?;
     let now = chrono::Utc::now();
     bot.id = Uuid::new_v4();
     bot.name = format!("{} (copy)", source.name);
@@ -7103,7 +7155,9 @@ async fn edit_and_resend(
     message_id: Uuid,
     content: String,
     attachments: Option<Vec<AttachmentInput>>,
+    hosted_web_search: Option<bool>,
 ) -> Result<Message, String> {
+    ensure_can_start_run(&state.role)?;
     let messages = ravenbot_db::queries::MessageQueries::list_by_thread(state.db.pool(), thread_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -7144,6 +7198,7 @@ async fn edit_and_resend(
         .ok_or_else(|| "Thread not found".to_string())?;
 
     let mut run = Run::new(thread.bot_id, thread_id);
+    run.hosted_web_search = hosted_web_search;
     ravenbot_db::queries::RunQueries::insert(state.db.pool(), &run)
         .await
         .map_err(|e| e.to_string())?;
@@ -7189,6 +7244,7 @@ async fn import_bot_bundle(
     state: State<'_, AppState>,
     bundle_json: String,
 ) -> Result<Uuid, String> {
+    ensure_owner(&state.role, "import bot bundles")?;
     let manager = ravenbot_sync::bundle::BundleManager::open(state.db.pool().clone()).await?;
     manager.import_from_json(&bundle_json).await
 }
@@ -7198,6 +7254,7 @@ async fn import_bot_bundle_from_file(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<Uuid, String> {
+    ensure_owner(&state.role, "import bot bundles")?;
     let manager = ravenbot_sync::bundle::BundleManager::open(state.db.pool().clone()).await?;
     manager.import_from_file(&path).await
 }
@@ -7221,6 +7278,7 @@ async fn install_job(
     provider: Option<String>,
     model: Option<String>,
 ) -> Result<job_library::InstalledJob, String> {
+    ensure_owner(&state.role, "install scheduled jobs")?;
     let parsed_oversight = match oversight
         .as_deref()
         .map(str::trim)
@@ -7264,6 +7322,7 @@ async fn create_routine(
     _description: String,
     instruction: String,
 ) -> Result<ravenbot_core::Routine, String> {
+    ensure_owner(&state.role, "create routines")?;
     let manager = ravenbot_scheduler::routine::RoutineManager::new(state.db.pool().clone());
     manager.create(bot_id, &name, &schedule, &instruction).await
 }
@@ -7291,6 +7350,7 @@ async fn update_routine(
     state: State<'_, AppState>,
     routine: ravenbot_core::Routine,
 ) -> Result<(), String> {
+    ensure_owner(&state.role, "update routines")?;
     // Validate the schedule before persisting
     ravenbot_scheduler::cron::CronParser::parse(&routine.schedule)?;
     let manager = ravenbot_scheduler::routine::RoutineManager::new(state.db.pool().clone());
@@ -7322,6 +7382,7 @@ async fn run_routine_now(
     app: tauri::AppHandle,
     routine_id: Uuid,
 ) -> Result<(), String> {
+    ensure_can_start_run(&state.role)?;
     let manager = ravenbot_scheduler::routine::RoutineManager::new(state.db.pool().clone());
     let routine = manager
         .get(routine_id)
@@ -7345,6 +7406,7 @@ async fn enable_routine_webhook(
     state: State<'_, AppState>,
     routine_id: Uuid,
 ) -> Result<serde_json::Value, String> {
+    ensure_owner(&state.role, "enable routine webhooks")?;
     // 32 hex chars from a v4 UUID pair — enough entropy for a bearer secret.
     let secret = format!(
         "{}{}",
@@ -8103,6 +8165,7 @@ async fn start_channel_task(
     app: tauri::AppHandle,
     task_id: Uuid,
 ) -> Result<serde_json::Value, String> {
+    ensure_can_start_run(&state.role)?;
     start_channel_task_inner(&app, &state.db, &state.runtime, task_id).await
 }
 
@@ -8116,6 +8179,7 @@ async fn channel_task_action(
     note: Option<String>,
 ) -> Result<ravenbot_core::ChannelTask, String> {
     if action == "start" {
+        ensure_can_start_run(&state.role)?;
         start_channel_task_inner(&app, &state.db, &state.runtime, task_id).await?;
         return ravenbot_db::queries::ChannelTaskQueries::get(state.db.pool(), task_id)
             .await
@@ -8246,7 +8310,9 @@ async fn send_message(
     content: String,
     attachments: Option<Vec<AttachmentInput>>,
     reply_to_id: Option<Uuid>,
+    hosted_web_search: Option<bool>,
 ) -> Result<Message, String> {
+    ensure_can_start_run(&state.role)?;
     // Save user message (with any inline image attachments)
     let mut user_msg = Message::user(thread_id, &content);
     if let Some(atts) = attachments {
@@ -8319,6 +8385,7 @@ async fn send_message(
 
     // Create and execute run
     let mut run = Run::new(thread.bot_id, thread_id);
+    run.hosted_web_search = hosted_web_search;
     ravenbot_db::queries::RunQueries::insert(state.db.pool(), &run)
         .await
         .map_err(|e| e.to_string())?;
@@ -9703,6 +9770,9 @@ async fn decide_approval(
     allowed: bool,
     note: Option<String>,
 ) -> Result<bool, String> {
+    if allowed {
+        ensure_can_start_run(&state.role)?;
+    }
     let request = ravenbot_db::queries::ApprovalQueries::get(state.db.pool(), approval_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -9878,10 +9948,16 @@ async fn answer_question(
     question_id: Uuid,
     answer: String,
 ) -> Result<bool, String> {
-    if let Some(question) = ravenbot_db::queries::QuestionQueries::get(state.db.pool(), question_id)
+    let question = ravenbot_db::queries::QuestionQueries::get(state.db.pool(), question_id)
         .await
-        .map_err(|e| e.to_string())?
-    {
+        .map_err(|e| e.to_string())?;
+    let cancel = question
+        .as_ref()
+        .is_some_and(|_| api_key_cancel_answer(&answer));
+    if state.role == "viewer" && !cancel {
+        ensure_can_start_run(&state.role)?;
+    }
+    if let Some(question) = question {
         if question.is_api_key_request() && !api_key_cancel_answer(&answer) {
             return Err(
                 "API keys must be entered in the secure card, not answered as text.".to_string(),
@@ -9996,6 +10072,7 @@ async fn resume_run(
     if run.state != RunState::Paused {
         return Err("Run is not paused".to_string());
     }
+    ensure_can_start_run(&state.role)?;
     execute_run_with_stream(&state, &app, &mut run).await?;
     let _ = app.emit(
         "agent-stream",
@@ -11490,6 +11567,7 @@ async fn steer_thread(
     thread_id: Uuid,
     content: String,
 ) -> Result<Message, String> {
+    ensure_can_start_run(&state.role)?;
     let content = content.trim().to_string();
     if content.is_empty() {
         return Err("A steering message cannot be empty.".to_string());
@@ -11521,7 +11599,9 @@ async fn regenerate_message(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
     thread_id: Uuid,
+    hosted_web_search: Option<bool>,
 ) -> Result<Message, String> {
+    ensure_can_start_run(&state.role)?;
     let messages = ravenbot_db::queries::MessageQueries::list_by_thread(state.db.pool(), thread_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -11550,6 +11630,7 @@ async fn regenerate_message(
         .ok_or_else(|| "Thread not found".to_string())?;
 
     let mut run = Run::new(thread.bot_id, thread_id);
+    run.hosted_web_search = hosted_web_search;
     ravenbot_db::queries::RunQueries::insert(state.db.pool(), &run)
         .await
         .map_err(|e| e.to_string())?;
@@ -11860,6 +11941,7 @@ async fn save_workflow(
     tasks: Vec<WorkflowTaskInput>,
     office_id: Option<Uuid>,
 ) -> Result<serde_json::Value, String> {
+    ensure_can_start_run(&state.role)?;
     let tasks = validate_workflow_definition(&name, &goal, &tasks)?;
     let id = match id
         .as_deref()
@@ -11905,6 +11987,9 @@ async fn set_workflow_schedule(
     workflow_id: String,
     interval_hours: u32,
 ) -> Result<Option<ravenbot_db::queries::WorkflowScheduleRecord>, String> {
+    if interval_hours > 0 {
+        ensure_can_start_run(&state.role)?;
+    }
     if interval_hours > 168 {
         return Err("Workflow schedules support at most 168 hours.".to_string());
     }
@@ -11948,6 +12033,7 @@ async fn mark_workflow_schedule_error(
     workflow_id: String,
     error: Option<String>,
 ) -> Result<(), String> {
+    ensure_can_start_run(&state.role)?;
     let workflow_id = Uuid::parse_str(workflow_id.trim())
         .map_err(|_| "The workflow id is not valid.".to_string())?
         .to_string();
@@ -11965,6 +12051,7 @@ async fn mark_workflow_schedule_error(
 async fn claim_due_workflow(
     state: State<'_, AppState>,
 ) -> Result<Option<ravenbot_db::queries::ClaimedWorkflow>, String> {
+    ensure_can_start_run(&state.role)?;
     let now = chrono::Utc::now().to_rfc3339();
     ravenbot_db::queries::WorkflowQueries::claim_due(state.db.pool(), &now)
         .await
@@ -12029,6 +12116,7 @@ async fn enable_workflow_webhook(
     state: State<'_, AppState>,
     workflow_id: String,
 ) -> Result<serde_json::Value, String> {
+    ensure_can_start_run(&state.role)?;
     let workflow_id = Uuid::parse_str(workflow_id.trim())
         .map_err(|_| "The workflow id is not valid.".to_string())?
         .to_string();
@@ -12091,6 +12179,7 @@ async fn begin_workflow_run(
     workflow_version: i64,
     goal: String,
 ) -> Result<String, String> {
+    ensure_can_start_run(&state.role)?;
     let workflow_id = Uuid::parse_str(workflow_id.trim())
         .map_err(|_| "The workflow id is not valid.".to_string())?
         .to_string();
@@ -12131,6 +12220,9 @@ async fn finish_workflow_run(
     let state_name = state_name.trim().to_lowercase();
     if !matches!(state_name.as_str(), "completed" | "failed" | "cancelled") {
         return Err("Workflow run state must be completed, failed, or cancelled.".to_string());
+    }
+    if state_name != "cancelled" {
+        ensure_can_start_run(&state.role)?;
     }
     let thread_id = match thread_id
         .as_deref()
@@ -12258,6 +12350,7 @@ async fn update_office_goal(
     max_tokens: Option<u64>,
     max_wall_seconds: Option<u64>,
 ) -> Result<ravenbot_db::queries::GoalDetail, String> {
+    ensure_can_start_run(&state.role)?;
     let office_id =
         Uuid::parse_str(office_id.trim()).map_err(|_| "The office id is not valid.".to_string())?;
     let room = ravenbot_db::queries::ChatRoomQueries::get(state.db.pool(), office_id)
@@ -12412,6 +12505,7 @@ async fn resume_office_goal(
     state: State<'_, AppState>,
     office_id: String,
 ) -> Result<ravenbot_db::queries::GoalDetail, String> {
+    ensure_can_start_run(&state.role)?;
     let office_id =
         Uuid::parse_str(office_id.trim()).map_err(|_| "The office id is not valid.".to_string())?;
     let goal = ravenbot_db::queries::GoalQueries::get_by_office(state.db.pool(), office_id)
@@ -12445,6 +12539,7 @@ async fn reopen_office_goal(
     state: State<'_, AppState>,
     office_id: String,
 ) -> Result<ravenbot_db::queries::GoalDetail, String> {
+    ensure_can_start_run(&state.role)?;
     let office_id =
         Uuid::parse_str(office_id.trim()).map_err(|_| "The office id is not valid.".to_string())?;
     let goal = ravenbot_db::queries::GoalQueries::get_by_office(state.db.pool(), office_id)
@@ -12497,6 +12592,7 @@ async fn start_thread_goal(
     max_rounds: Option<u32>,
     max_tokens: Option<u64>,
 ) -> Result<ravenbot_db::queries::GoalDetail, String> {
+    ensure_can_start_run(&state.role)?;
     let thread_id =
         Uuid::parse_str(thread_id.trim()).map_err(|_| "The thread id is not valid.".to_string())?;
     let thread = ravenbot_db::queries::ThreadQueries::get(state.db.pool(), thread_id)
@@ -12626,6 +12722,7 @@ async fn resume_thread_goal(
     max_rounds: Option<u32>,
     max_tokens: Option<u64>,
 ) -> Result<ravenbot_db::queries::GoalDetail, String> {
+    ensure_can_start_run(&state.role)?;
     let thread_id =
         Uuid::parse_str(thread_id.trim()).map_err(|_| "The thread id is not valid.".to_string())?;
     let goal = ravenbot_db::queries::GoalQueries::get_by_thread(state.db.pool(), thread_id)
@@ -13070,6 +13167,7 @@ async fn retry_work_item(
     app: tauri::AppHandle,
     id: String,
 ) -> Result<(), String> {
+    ensure_can_start_run(&state.role)?;
     let item = ravenbot_db::queries::WorkItemQueries::get(state.db.pool(), id.trim())
         .await
         .map_err(|error| error.to_string())?
@@ -13121,6 +13219,7 @@ async fn unblock_work_item(
     app: tauri::AppHandle,
     id: String,
 ) -> Result<(), String> {
+    ensure_can_start_run(&state.role)?;
     let item = ravenbot_db::queries::WorkItemQueries::get(state.db.pool(), id.trim())
         .await
         .map_err(|error| error.to_string())?
@@ -13165,6 +13264,7 @@ async fn request_work_changes(
     id: String,
     comment: String,
 ) -> Result<(), String> {
+    ensure_can_start_run(&state.role)?;
     let comment = comment.trim();
     if comment.is_empty() {
         return Err("Explain what needs to change.".to_string());
@@ -13194,6 +13294,7 @@ async fn approve_work_review(
     id: String,
     comment: Option<String>,
 ) -> Result<(), String> {
+    ensure_can_start_run(&state.role)?;
     let item = ravenbot_db::queries::WorkItemQueries::get(state.db.pool(), id.trim())
         .await
         .map_err(|error| error.to_string())?
@@ -13580,8 +13681,16 @@ pub(crate) async fn execute_graph_for_host(
             let name = roster_name(r, node.bot_id);
             // Pure conversation: the bubble carries only the agent's reply;
             // author identity lives in the row gutter, task text on the board.
-            let body = output.trim().to_string();
-            let _ = post_bot_message(db.pool(), tid, node.bot_id, name.clone(), body).await;
+            let _ = post_node_message(
+                db.pool(),
+                tid,
+                node.bot_id,
+                name.clone(),
+                node.thread_id,
+                output.clone(),
+                None,
+            )
+            .await;
             outputs.push((name, output.clone()));
         }
 
@@ -13694,6 +13803,7 @@ async fn execute_graph(
     tasks: Vec<GraphTask>,
     chatroom_id: Option<Uuid>,
 ) -> Result<GraphResult, String> {
+    ensure_can_start_run(&state.role)?;
     execute_graph_for_host(
         &state.db,
         &state.runtime,
@@ -17313,6 +17423,65 @@ async fn post_bot_message_with_context(
         .map_err(|e| e.to_string())
 }
 
+/// Post a graph node's exact answer into the room and copy its structured
+/// citation metadata. Offsets are copied only when the text is byte-identical;
+/// transformed or concatenated office summaries never inherit stale anchors.
+async fn post_node_message(
+    pool: &sqlx::SqlitePool,
+    thread_id: Uuid,
+    bot_id: Uuid,
+    name: String,
+    node_thread_id: Option<Uuid>,
+    text: String,
+    context: Option<ContextSnapshot>,
+) -> Result<(), String> {
+    let mut msg = Message::assistant_from_bot(thread_id, bot_id, name, text.clone());
+    if let Some(context) = context {
+        msg.context_used_tokens = Some(context.used);
+        msg.context_window_tokens = Some(context.window);
+        msg.context_compacted = context.compacted;
+        msg.context_system_tokens = Some(context.system);
+        msg.context_tool_tokens = Some(context.tool);
+        msg.context_memory_tokens = Some(context.memory);
+        msg.context_message_tokens = Some(context.message);
+    }
+    if let Some(node_thread_id) = node_thread_id {
+        if let Ok(messages) =
+            ravenbot_db::queries::MessageQueries::list_by_thread(pool, node_thread_id).await
+        {
+            if let Some(source) = messages
+                .iter()
+                .rev()
+                .find(|message| message.role == ravenbot_core::MessageRole::Assistant)
+            {
+                if let (
+                    ravenbot_core::MessageContent::Text {
+                        text: source_text,
+                        sources: source_sources,
+                        citation_anchors: source_anchors,
+                        ..
+                    },
+                    ravenbot_core::MessageContent::Text {
+                        sources,
+                        citation_anchors,
+                        ..
+                    },
+                ) = (&source.content, &mut msg.content)
+                {
+                    if source_text == &text {
+                        *sources = source_sources.clone();
+                        *citation_anchors = source_anchors.clone();
+                    }
+                }
+            }
+        }
+    }
+    ravenbot_db::queries::MessageQueries::insert(pool, &msg)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Build the planner input from the room transcript plus the latest request, so
 /// a follow-up (e.g. an answer to the CEO's clarifying question) is understood
 /// in context instead of being planned in isolation.
@@ -20782,7 +20951,7 @@ async fn office_turn(
             let turn_status = checklist_status(&turn_failures);
             // Pull each node's real output (in dependency order), with the bot
             // that produced it, so the room shows a genuine conversation.
-            let node_results: Vec<(uuid::Uuid, String, String, String)> = {
+            let node_results: Vec<(uuid::Uuid, String, String, String, Option<Uuid>)> = {
                 let g = graph.lock().await;
                 let mut out = Vec::new();
                 for nid in g.ordered_node_ids() {
@@ -20797,6 +20966,7 @@ async fn office_turn(
                                 label,
                                 node.instruction.clone(),
                                 result.clone(),
+                                node.thread_id,
                             ));
                         }
                     }
@@ -20853,13 +21023,15 @@ async fn office_turn(
             // Pure conversation: the bubble carries only the agent's reply —
             // the row's author header/gutter identifies who and the board
             // carries what task they were given.
-            for (bot_id, name, _instruction, output) in &node_results {
-                let _ = post_bot_message(
+            for (bot_id, name, _instruction, output, node_thread_id) in &node_results {
+                let _ = post_node_message(
                     db.pool(),
                     thread_id,
                     *bot_id,
                     name.clone(),
-                    output.trim().to_string(),
+                    *node_thread_id,
+                    output.clone(),
+                    None,
                 )
                 .await;
             }
@@ -20895,7 +21067,7 @@ async fn office_turn(
             // The lead writes the final, integrated answer (also attributed).
             let node_outputs: Vec<(String, String)> = node_results
                 .iter()
-                .map(|(_, label, _, output)| (label.clone(), output.clone()))
+                .map(|(_, label, _, output, _)| (label.clone(), output.clone()))
                 .collect();
             // Include failures in the synthesis context. Otherwise the lead
             // reads only successful outputs and writes "all done" while a node
@@ -21418,6 +21590,7 @@ async fn set_office_queue_paused(
     chatroom_id: Uuid,
     paused: bool,
 ) -> Result<(), String> {
+    ensure_can_start_run(&state.role)?;
     persist_office_queue_paused(&state.db, chatroom_id, paused).await?;
     if !paused {
         let db = state.db.clone();
@@ -21448,6 +21621,7 @@ async fn run_office_queue_item_next(
     chatroom_id: Uuid,
     id: Uuid,
 ) -> Result<bool, String> {
+    ensure_can_start_run(&state.role)?;
     promote_queued_message(&state.db, chatroom_id, id).await?;
     if office_is_active(chatroom_id) || office_queue_paused(&state.db, chatroom_id).await {
         return Ok(false);
@@ -21489,6 +21663,7 @@ async fn send_to_chatroom(
     reply_to_id: Option<Uuid>,
     recipient_bot_id: Option<Uuid>,
 ) -> Result<serde_json::Value, String> {
+    ensure_can_start_run(&state.role)?;
     let visible = content.clone();
     let queue_attachments = attachments.clone().unwrap_or_default();
     if let Some(reply_id) = reply_to_id {
@@ -23452,6 +23627,9 @@ async fn set_office_autonomy(
     chatroom_id: Uuid,
     enabled: bool,
 ) -> Result<(), String> {
+    if enabled {
+        ensure_can_start_run(&state.role)?;
+    }
     ravenbot_db::queries::AppSettingsQueries::set(
         state.db.pool(),
         &office_autonomy_key(chatroom_id),
@@ -31350,6 +31528,54 @@ mod office_cycle_tests {
 }
 
 #[cfg(test)]
+mod hosted_search_policy_tests {
+    use super::*;
+
+    #[test]
+    fn only_owners_can_change_the_shared_hosted_search_default() {
+        let mut existing = ravenbot_core::Bot::new("Policy", "role test");
+        existing.config.hosted_web_search = false;
+        let mut owner_edit = existing.clone();
+        owner_edit.config.hosted_web_search = true;
+        assert!(
+            preserve_hosted_search_default("owner", owner_edit.clone(), &existing)
+                .expect("owner opt-in")
+                .config
+                .hosted_web_search
+        );
+
+        let mut operator_edit = existing.clone();
+        operator_edit.config.hosted_web_search = true;
+        assert!(preserve_hosted_search_default("operator", operator_edit, &existing).is_err());
+
+        let mut stale_edit = existing.clone();
+        stale_edit.config.hosted_web_search = false;
+        existing.config.hosted_web_search = true;
+        assert!(preserve_hosted_search_default("operator", stale_edit, &existing).is_err());
+        let unchanged_edit = existing.clone();
+        let preserved = preserve_hosted_search_default("operator", unchanged_edit, &existing)
+            .expect("unrelated edit with the current default is allowed");
+        assert!(preserved.config.hosted_web_search);
+    }
+
+    #[test]
+    fn viewers_cannot_start_runs_or_import_bundles() {
+        assert!(ensure_can_start_run("viewer").is_err());
+        assert!(ensure_can_start_run("operator").is_ok());
+        assert!(ensure_can_start_run("owner").is_ok());
+        assert!(ensure_owner("viewer", "import bot bundles").is_err());
+        assert!(ensure_owner("operator", "import bot bundles").is_err());
+        assert!(ensure_owner("owner", "import bot bundles").is_ok());
+        assert!(duplicated_hosted_search_default("viewer", true).is_err());
+        assert_eq!(
+            duplicated_hosted_search_default("operator", true),
+            Ok(false)
+        );
+        assert_eq!(duplicated_hosted_search_default("owner", true), Ok(true));
+    }
+}
+
+#[cfg(test)]
 mod office_graph_persistence_tests {
     use super::*;
 
@@ -31363,6 +31589,97 @@ mod office_graph_persistence_tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn office_node_posts_copy_citations_only_for_identical_text() {
+        let (db, path) = temp_db("office-citations").await;
+        let bot = ravenbot_core::Bot::new("Researcher", "grounded nodes");
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .expect("bot");
+        let room_thread = ravenbot_core::Thread::new(bot.id, "Office");
+        let node_thread = ravenbot_core::Thread::new(bot.id, "Node");
+        ravenbot_db::queries::ThreadQueries::create(db.pool(), &room_thread)
+            .await
+            .expect("room thread");
+        ravenbot_db::queries::ThreadQueries::create(db.pool(), &node_thread)
+            .await
+            .expect("node thread");
+        let sources = vec![ravenbot_core::Source::sanitized_with_provider(
+            "https://example.com/research",
+            Some("Research"),
+            Some("Evidence"),
+            Some("openrouter"),
+        )
+        .unwrap()];
+        let anchors = vec![ravenbot_core::CitationAnchor {
+            source_index: 0,
+            start: 0,
+            end: 8,
+        }];
+        let node_message = ravenbot_core::Message::assistant_with_citations(
+            node_thread.id,
+            "Grounded answer",
+            "",
+            sources.clone(),
+            anchors.clone(),
+        );
+        ravenbot_db::queries::MessageQueries::insert(db.pool(), &node_message)
+            .await
+            .expect("node message");
+
+        post_node_message(
+            db.pool(),
+            room_thread.id,
+            bot.id,
+            bot.name.clone(),
+            Some(node_thread.id),
+            "Grounded answer".to_string(),
+            None,
+        )
+        .await
+        .expect("identical office post");
+        post_node_message(
+            db.pool(),
+            room_thread.id,
+            bot.id,
+            bot.name.clone(),
+            Some(node_thread.id),
+            "Transformed answer".to_string(),
+            None,
+        )
+        .await
+        .expect("transformed office post");
+
+        let messages =
+            ravenbot_db::queries::MessageQueries::list_by_thread(db.pool(), room_thread.id)
+                .await
+                .expect("room messages");
+        assert_eq!(messages.len(), 2);
+        match &messages[0].content {
+            ravenbot_core::MessageContent::Text {
+                sources: copied_sources,
+                citation_anchors: copied_anchors,
+                ..
+            } => {
+                assert_eq!(copied_sources, &sources);
+                assert_eq!(copied_anchors, &anchors);
+            }
+            _ => panic!("expected office text"),
+        }
+        match &messages[1].content {
+            ravenbot_core::MessageContent::Text {
+                sources: copied_sources,
+                citation_anchors: copied_anchors,
+                ..
+            } => {
+                assert!(copied_sources.is_empty());
+                assert!(copied_anchors.is_empty());
+            }
+            _ => panic!("expected office text"),
+        }
+        cleanup(&path);
     }
 
     #[tokio::test]
@@ -31514,9 +31831,14 @@ mod thread_goal_tests {
                     usage: Usage {
                         input_tokens: 11,
                         output_tokens: 4,
+
+                        hosted_search_requests: 0,
+                        hosted_search_cost: None,
                     },
                     reasoning: None,
                     sources: Vec::new(),
+
+                    citation_anchors: Vec::new(),
                 });
             }
             Ok(ModelResponse {
@@ -31528,9 +31850,12 @@ mod thread_goal_tests {
                 usage: Usage {
                     input_tokens: 20,
                     output_tokens: 8,
-                },
+
+                    hosted_search_requests: 0,
+                    hosted_search_cost: None,},
                 reasoning: None,
-                sources: Vec::new(),})
+                sources: Vec::new(),
+                citation_anchors: Vec::new(),})
         }
 
         async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {

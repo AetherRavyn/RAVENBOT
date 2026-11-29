@@ -129,12 +129,13 @@ pub enum ModelError {
     #[error("Auth error: {0}")]
     Auth(String),
     /// The HTTP stream ended without the provider's terminal signal. The
-    /// partial text and any complete citations are preserved so the runtime can
-    /// persist the answer honestly.
+    /// partial text, complete sources, and resolvable inline citation anchors
+    /// are preserved so the runtime can persist the answer honestly.
     #[error("model stream ended before completion")]
     IncompleteStream {
         partial: String,
         sources: Vec<ravenbot_core::Source>,
+        citation_anchors: Vec<ravenbot_core::CitationAnchor>,
     },
 }
 
@@ -313,15 +314,24 @@ pub struct ModelResponse {
     /// Native provider citations/grounding sources for this response.
     #[serde(default)]
     pub sources: Vec<ravenbot_core::Source>,
+    /// Validated inline citation endpoints into the final content/source list.
+    #[serde(default)]
+    pub citation_anchors: Vec<ravenbot_core::CitationAnchor>,
 }
 
 /// Token usage information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// Input tokens
     pub input_tokens: u64,
     /// Output tokens
     pub output_tokens: u64,
+    /// Provider-hosted web searches performed for this completion.
+    #[serde(default)]
+    pub hosted_search_requests: u32,
+    /// Provider-reported cost of hosted server-tool use, when supplied.
+    #[serde(default)]
+    pub hosted_search_cost: Option<f64>,
 }
 
 impl Usage {
@@ -333,11 +343,23 @@ impl Usage {
     }
 }
 
+/// Per-call model options that are additive to the established provider API.
+#[derive(Debug, Clone, Default)]
+pub struct ModelCallOptions {
+    /// Explicitly enable provider-hosted web search. Defaults to off.
+    pub hosted_web_search: bool,
+}
+
 /// Trait for model providers
 #[async_trait::async_trait]
 pub trait ModelProviderTrait: Send + Sync {
     /// Get the provider type
     fn provider_type(&self) -> ModelProvider;
+
+    /// Whether this provider implements explicit hosted web search.
+    fn supports_hosted_search(&self) -> bool {
+        false
+    }
 
     /// Send a completion request
     async fn complete(
@@ -347,6 +369,29 @@ pub trait ModelProviderTrait: Send + Sync {
         temperature: f32,
         max_tokens: u32,
     ) -> Result<ModelResponse, ModelError>;
+
+    /// Send a completion request with additive per-call options.
+    ///
+    /// Providers without hosted-search support preserve the original request
+    /// path when search is off and fail explicitly instead of silently ignoring
+    /// an enabled search policy.
+    async fn complete_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        temperature: f32,
+        max_tokens: u32,
+        options: &ModelCallOptions,
+    ) -> Result<ModelResponse, ModelError> {
+        if options.hosted_web_search {
+            return Err(ModelError::Provider(format!(
+                "{} does not support hosted web search",
+                self.provider_type().display_name()
+            )));
+        }
+        self.complete(messages, tools, temperature, max_tokens)
+            .await
+    }
 
     /// Send a completion request with live token streaming.
     ///
@@ -377,6 +422,34 @@ pub trait ModelProviderTrait: Send + Sync {
             }
         }
         Ok(response)
+    }
+
+    /// Send a streaming completion request with additive per-call options.
+    async fn complete_stream_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        temperature: f32,
+        max_tokens: u32,
+        on_delta: DeltaCallback,
+        enable_reasoning: bool,
+        options: &ModelCallOptions,
+    ) -> Result<ModelResponse, ModelError> {
+        if options.hosted_web_search {
+            return Err(ModelError::Provider(format!(
+                "{} does not support hosted web search",
+                self.provider_type().display_name()
+            )));
+        }
+        self.complete_stream(
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            on_delta,
+            enable_reasoning,
+        )
+        .await
     }
 
     /// Check if the provider is available
@@ -419,6 +492,126 @@ pub fn create_provider(
             base_url.unwrap_or_default(),
             "",
         )),
+    }
+}
+
+#[cfg(test)]
+mod model_call_options_tests {
+    use super::*;
+
+    struct StubProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProviderTrait for StubProvider {
+        fn provider_type(&self) -> ModelProvider {
+            ModelProvider::Local
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDefinition],
+            _temperature: f32,
+            _max_tokens: u32,
+        ) -> Result<ModelResponse, ModelError> {
+            Ok(ModelResponse {
+                content: Some("answer".to_string()),
+                tool_calls: Vec::new(),
+                usage: Usage::default(),
+                reasoning: None,
+                sources: Vec::new(),
+                citation_anchors: Vec::new(),
+            })
+        }
+
+        async fn health_check(&self) -> Result<bool, ModelError> {
+            Ok(true)
+        }
+
+        fn with_model(self: Box<Self>, _model_id: String) -> Box<dyn ModelProviderTrait> {
+            self
+        }
+    }
+
+    #[test]
+    fn legacy_response_and_usage_json_decode_with_empty_hosted_search_metadata() {
+        let response: ModelResponse = serde_json::from_value(serde_json::json!({
+            "content": "legacy",
+            "tool_calls": [],
+            "usage": {"input_tokens": 2, "output_tokens": 1}
+        }))
+        .expect("legacy response");
+        assert!(response.citation_anchors.is_empty());
+        assert_eq!(response.usage.hosted_search_requests, 0);
+        assert_eq!(response.usage.hosted_search_cost, None);
+    }
+
+    #[tokio::test]
+    async fn default_options_delegate_when_off_and_reject_hosted_search_when_on() {
+        let provider = StubProvider;
+        assert!(!ModelCallOptions::default().hosted_web_search);
+        assert!(!provider.supports_hosted_search());
+
+        let response = provider
+            .complete_with_options(&[], &[], 0.0, 10, &ModelCallOptions::default())
+            .await
+            .expect("off delegates");
+        assert_eq!(response.content.as_deref(), Some("answer"));
+
+        let error = provider
+            .complete_with_options(
+                &[],
+                &[],
+                0.0,
+                10,
+                &ModelCallOptions {
+                    hosted_web_search: true,
+                },
+            )
+            .await
+            .expect_err("unsupported search");
+        assert!(
+            matches!(error, ModelError::Provider(message) if message.contains("hosted web search"))
+        );
+
+        let streamed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = streamed.clone();
+        let response = provider
+            .complete_stream_with_options(
+                &[],
+                &[],
+                0.0,
+                10,
+                Arc::new(move |chunk| {
+                    if let StreamChunk::Text(text) = chunk {
+                        captured.lock().unwrap().push(text.to_string());
+                    }
+                }),
+                false,
+                &ModelCallOptions::default(),
+            )
+            .await
+            .expect("stream off delegates");
+        assert_eq!(response.content.as_deref(), Some("answer"));
+        assert_eq!(streamed.lock().unwrap().concat(), "answer");
+
+        let error = provider
+            .complete_stream_with_options(
+                &[],
+                &[],
+                0.0,
+                10,
+                Arc::new(|_| {}),
+                false,
+                &ModelCallOptions {
+                    hosted_web_search: true,
+                },
+            )
+            .await
+            .expect_err("unsupported stream search");
+        assert!(
+            matches!(error, ModelError::Provider(message) if message.contains("hosted web search"))
+        );
     }
 }
 

@@ -879,6 +879,7 @@ fn hydrate_message(
                     "⚠️ This message could not be decoded ({error}). Its original content is preserved in the database."
                 ),
                 sources: Vec::new(),
+                citation_anchors: Vec::new(),
                 reasoning: None,
                 tools: Vec::new(),
                 spans: Vec::new(),
@@ -1128,8 +1129,8 @@ impl RunQueries {
             .map(|o| serde_json::to_string(o).unwrap_or_default());
 
         sqlx::query(
-            "INSERT INTO runs (id, bot_id, thread_id, parent_run_id, state, checkpoint, outcome, tokens_consumed, cost_estimate, model_cost, tool_cost, created_at, updated_at, completed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO runs (id, bot_id, thread_id, parent_run_id, state, checkpoint, outcome, tokens_consumed, cost_estimate, model_cost, tool_cost, created_at, updated_at, completed_at, hosted_web_search)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(run.id.to_string())
         .bind(run.bot_id.to_string())
@@ -1145,6 +1146,7 @@ impl RunQueries {
         .bind(run.created_at.to_rfc3339())
         .bind(run.updated_at.to_rfc3339())
         .bind(run.completed_at.map(|dt| dt.to_rfc3339()))
+        .bind(run.hosted_web_search.map(i64::from))
         .execute(pool)
         .await?;
 
@@ -1209,6 +1211,7 @@ impl RunQueries {
                             .map(|dt| dt.with_timezone(&chrono::Utc))
                             .ok()
                     }),
+                    hosted_web_search: row.hosted_web_search.map(|value| value != 0),
                 }))
             }
             None => Ok(None),
@@ -1348,7 +1351,7 @@ impl RunQueries {
             .map(|o| serde_json::to_string(o).unwrap_or_default());
 
         sqlx::query(
-            "UPDATE runs SET state = ?, checkpoint = ?, outcome = ?, tokens_consumed = ?, cost_estimate = ?, model_cost = ?, tool_cost = ?, updated_at = ?, completed_at = ?
+            "UPDATE runs SET state = ?, checkpoint = ?, outcome = ?, tokens_consumed = ?, cost_estimate = ?, model_cost = ?, tool_cost = ?, updated_at = ?, completed_at = ?, hosted_web_search = ?
              WHERE id = ?"
         )
         .bind(state)
@@ -1360,6 +1363,7 @@ impl RunQueries {
         .bind(run.tool_cost)
         .bind(run.updated_at.to_rfc3339())
         .bind(run.completed_at.map(|dt| dt.to_rfc3339()))
+        .bind(run.hosted_web_search.map(i64::from))
         .bind(run.id.to_string())
         .execute(pool)
         .await?;
@@ -4195,6 +4199,7 @@ impl SearchQueries {
                 serde_json::from_str(&row.3).unwrap_or(ravenbot_core::MessageContent::Text {
                     text: String::new(),
                     sources: Vec::new(),
+                    citation_anchors: Vec::new(),
                     reasoning: None,
                     tools: Vec::new(),
                     spans: Vec::new(),
@@ -13239,6 +13244,54 @@ mod teams_tests {
         assert!(TeamsQueries::claim_event(&pool, "conv-2", "activity-1")
             .await
             .expect("other conversation"));
+    }
+}
+
+#[cfg(test)]
+mod hosted_web_search_tests {
+    use super::*;
+    use crate::migrations;
+
+    async fn db() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        migrations::run(&pool).await.expect("migrations");
+        pool
+    }
+
+    #[tokio::test]
+    async fn run_hosted_web_search_snapshot_round_trips_on_insert_get_and_update() {
+        let pool = db().await;
+        let bot = ravenbot_core::Bot::new("Researcher", "current sources");
+        BotQueries::insert(&pool, &bot).await.expect("bot");
+        let thread = ravenbot_core::Thread::new(bot.id, "Search policy");
+        ThreadQueries::create(&pool, &thread).await.expect("thread");
+
+        for inserted in [None, Some(false), Some(true)] {
+            let mut run = ravenbot_core::Run::new(bot.id, thread.id);
+            run.hosted_web_search = inserted;
+            RunQueries::insert(&pool, &run).await.expect("insert run");
+            let mut loaded = RunQueries::get(&pool, run.id)
+                .await
+                .expect("get run")
+                .expect("run exists");
+            assert_eq!(loaded.hosted_web_search, inserted);
+
+            for updated in [Some(false), Some(true), None] {
+                loaded.hosted_web_search = updated;
+                RunQueries::update(&pool, &loaded)
+                    .await
+                    .expect("update run");
+                let reloaded = RunQueries::get(&pool, run.id)
+                    .await
+                    .expect("reload run")
+                    .expect("run exists");
+                assert_eq!(reloaded.hosted_web_search, updated);
+            }
+        }
     }
 }
 

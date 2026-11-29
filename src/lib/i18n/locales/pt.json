@@ -212,6 +212,8 @@
     "open": "Abrir imagem"
   },
   "thread": {
+    "hostedSearch": "Pesquisa hospedada",
+    "hostedSearchHint": "Usar a pesquisa web pública da OpenRouter nesta execução (pode adicionar taxas; máximo de quatro pesquisas).",
     "threads": "Conversas",
     "noThreads": "Nenhuma conversa ainda",
     "welcome": "Inicie uma conversa com {{name}}",
@@ -333,6 +335,11 @@
     "you": "Você"
   },
   "settings": {
+    "hostedSearch": "Pesquisa web hospedada",
+    "hostedSearchEnable": "Permitir que o OpenRouter pesquise fontes atuais na web pública",
+    "hostedSearchHint": "A pesquisa está desativada por padrão. A OpenRouter pode cobrar taxas adicionais; cada execução é limitada a quatro pesquisas; cada solicitação com duas pesquisas e cinco resultados no total.",
+    "hostedSearchUnsupported": "A pesquisa hospedada está disponível apenas para a OpenRouter nesta versão.",
+    "hostedSearchModelUnsupported": "Este modelo da OpenRouter pesquisa na web por padrão; portanto, a RAVENBOT não pode garantir que a pesquisa esteja desativada.",
     "title": "Configurações",
     "apiKeys": "Chaves de API",
     "apiKeysDesc": "Configure chaves de API para provedores de modelo. As chaves usam o chaveiro do seu sistema quando disponível, com fallback para o banco de dados local.",
@@ -2191,7 +2198,9 @@
     "artifact": "Artefato",
     "artifactTip": "Abrir no painel de artefatos (canvas)",
     "reasoning": "🧠 Raciocínio",
-    "table": "Tabela"
+    "table": "Tabela",
+    "citationOpen": "Abrir fonte {{number}}",
+    "citationTitle": "Abrir fonte {{number}}: {{title}}"
   },
   "avatar": {
     "preview": "Prévia da identidade do agente",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "Crítico"
   },
   "tasks": {
+    "hostedSearch": "Usar pesquisa web hospedada",
+    "hostedSearchHint": "A OpenRouter pode adicionar taxas de pesquisa. Esta tarefa é limitada a quatro pesquisas; cada solicitação com duas pesquisas e cinco resultados no total.",
     "title": "Tarefas",
     "subtitle": "Trabalho em segundo plano que os agentes enfileiraram, executaram ou concluíram na frota.",
     "empty": "Ainda não há tarefas.",

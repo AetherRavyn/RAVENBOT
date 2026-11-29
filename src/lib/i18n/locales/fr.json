@@ -212,6 +212,8 @@
     "open": "Ouvrir l'image"
   },
   "thread": {
+    "hostedSearch": "Recherche hébergée",
+    "hostedSearchHint": "Utiliser la recherche web publique d’OpenRouter pour cette exécution (frais possibles ; quatre recherches maximum).",
     "threads": "Fils",
     "noThreads": "Aucun fil pour le moment",
     "welcome": "Commencez une conversation avec {{name}}",
@@ -333,6 +335,11 @@
     "you": "Vous"
   },
   "settings": {
+    "hostedSearch": "Recherche web hébergée",
+    "hostedSearchEnable": "Autoriser OpenRouter à rechercher des sources récentes sur le web public",
+    "hostedSearchHint": "La recherche est désactivée par défaut. OpenRouter peut facturer des frais supplémentaires ; chaque exécution est limitée à quatre recherches ; chaque requête à deux recherches et cinq résultats au total.",
+    "hostedSearchUnsupported": "La recherche hébergée est disponible uniquement pour OpenRouter dans cette version.",
+    "hostedSearchModelUnsupported": "Ce modèle OpenRouter effectue des recherches sur le Web par défaut ; RAVENBOT ne peut donc pas garantir que la recherche est désactivée.",
     "title": "Paramètres",
     "apiKeys": "Clés API",
     "apiKeysDesc": "Configurez les clés API des fournisseurs. Le trousseau du système est utilisé lorsqu’il est disponible, avec un repli sur la base locale.",
@@ -2094,7 +2101,9 @@
     "artifact": "Artefact",
     "artifactTip": "Ouvrir dans le panneau artefact (canevas)",
     "reasoning": "🧠 Raisonnement",
-    "table": "Tableau"
+    "table": "Tableau",
+    "citationOpen": "Ouvrir la source {{number}}",
+    "citationTitle": "Ouvrir la source {{number}} : {{title}}"
   },
   "avatar": {
     "preview": "Aperçu de l'identité de l'agent",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "Critique"
   },
   "tasks": {
+    "hostedSearch": "Utiliser la recherche web hébergée",
+    "hostedSearchHint": "OpenRouter peut ajouter des frais de recherche. Cette tâche est limitée à quatre recherches ; chaque requête à deux recherches et cinq résultats au total.",
     "title": "Tâches",
     "subtitle": "Travail d'arrière-plan que les agents ont mis en file, exécuté ou terminé dans la flotte.",
     "empty": "Aucune tâche pour l'instant.",

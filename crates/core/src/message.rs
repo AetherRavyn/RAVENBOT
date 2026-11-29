@@ -385,6 +385,87 @@ impl SourceAccumulator {
     }
 }
 
+/// Maximum inline citation markers persisted with one assistant message.
+pub const MAX_MESSAGE_CITATION_ANCHORS: usize = 64;
+
+/// A clickable inline citation endpoint into a message's Markdown source.
+///
+/// Offsets are half-open UTF-16 code units, matching JavaScript string indexing.
+/// The source index always refers to the final validated `sources` snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitationAnchor {
+    pub source_index: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl CitationAnchor {
+    /// Validate an untrusted provider/IPC anchor against the final text and
+    /// source list. Boundaries that split a surrogate pair are rejected.
+    pub fn sanitized(
+        source_index: u32,
+        start: u32,
+        end: u32,
+        text: &str,
+        source_count: usize,
+    ) -> Option<Self> {
+        if source_index as usize >= source_count || start >= end {
+            return None;
+        }
+        let utf16_len = text.encode_utf16().count() as u32;
+        if end > utf16_len || !utf16_boundary(text, start) || !utf16_boundary(text, end) {
+            return None;
+        }
+        Some(Self {
+            source_index,
+            start,
+            end,
+        })
+    }
+}
+
+fn utf16_boundary(text: &str, offset: u32) -> bool {
+    if offset as usize > text.encode_utf16().count() {
+        return false;
+    }
+    text.encode_utf16()
+        .nth(offset as usize)
+        .is_none_or(|unit| !(0xdc00..=0xdfff).contains(&unit))
+}
+
+/// Validate, deduplicate, sort, and cap anchors against the final source list.
+pub fn normalize_citation_anchors(
+    text: &str,
+    sources: &[Source],
+    anchors: impl IntoIterator<Item = CitationAnchor>,
+) -> Vec<CitationAnchor> {
+    let mut out = Vec::new();
+    for anchor in anchors {
+        let Some(anchor) = CitationAnchor::sanitized(
+            anchor.source_index,
+            anchor.start,
+            anchor.end,
+            text,
+            sources.len(),
+        ) else {
+            continue;
+        };
+        if !out.contains(&anchor) {
+            out.push(anchor);
+        }
+        if out.len() >= MAX_MESSAGE_CITATION_ANCHORS {
+            break;
+        }
+    }
+    out.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.source_index.cmp(&b.source_index))
+    });
+    out
+}
+
 /// Content of a message - can be plain text or structured
 /**
  * One tool invocation an agent made while producing a message.
@@ -494,6 +575,9 @@ pub enum MessageContent {
         /// Web sources/citations backing this message (empty for most messages)
         #[serde(default)]
         sources: Vec<Source>,
+        /// Inline citation endpoints into `text` (empty for legacy messages).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        citation_anchors: Vec<CitationAnchor>,
         /**
          * The model's reasoning for this message, across every round of the run
          * that produced it.
@@ -553,6 +637,7 @@ impl Message {
             content: MessageContent::Text {
                 text: text.into(),
                 sources: Vec::new(),
+                citation_anchors: Vec::new(),
                 reasoning: None,
                 tools: Vec::new(),
                 spans: Vec::new(),
@@ -582,6 +667,7 @@ impl Message {
             content: MessageContent::Text {
                 text: text.into(),
                 sources: Vec::new(),
+                citation_anchors: Vec::new(),
                 reasoning: None,
                 tools: Vec::new(),
                 spans: Vec::new(),
@@ -628,6 +714,7 @@ impl Message {
             content: MessageContent::Text {
                 text: text.into(),
                 sources,
+                citation_anchors: Vec::new(),
                 reasoning: None,
                 tools: Vec::new(),
                 spans: Vec::new(),
@@ -673,6 +760,7 @@ impl Message {
             content: MessageContent::Text {
                 text: text.into(),
                 sources,
+                citation_anchors: Vec::new(),
                 reasoning,
                 tools: Vec::new(),
                 spans: Vec::new(),
@@ -691,6 +779,28 @@ impl Message {
             context_message_tokens: None,
             created_at: Utc::now(),
         }
+    }
+
+    /// Create an assistant reply with sources and validated inline citation
+    /// anchors. Anchors are normalized against the final text/source snapshot.
+    pub fn assistant_with_citations(
+        thread_id: Uuid,
+        text: impl Into<String>,
+        reasoning: impl Into<String>,
+        sources: Vec<Source>,
+        citation_anchors: Vec<CitationAnchor>,
+    ) -> Self {
+        let text = text.into();
+        let citation_anchors = normalize_citation_anchors(&text, &sources, citation_anchors);
+        let mut message = Self::assistant_with_reasoning(thread_id, text, reasoning, sources);
+        if let MessageContent::Text {
+            citation_anchors: anchors,
+            ..
+        } = &mut message.content
+        {
+            *anchors = citation_anchors;
+        }
+        message
     }
 
     /**
@@ -901,6 +1011,71 @@ mod tests {
         .expect("legacy source");
         assert!(source.provider.is_none());
         assert!(source.snippet.is_none());
+    }
+
+    #[test]
+    fn citation_anchors_validate_utf16_bounds_and_remap_against_sources() {
+        let text = "A 😀 claim";
+        let sources =
+            vec![Source::sanitized("https://example.com", Some("Example"), None).unwrap()];
+        let anchors = normalize_citation_anchors(
+            text,
+            &sources,
+            [
+                CitationAnchor {
+                    source_index: 0,
+                    start: 2,
+                    end: 4,
+                },
+                CitationAnchor {
+                    source_index: 0,
+                    start: 3,
+                    end: 4,
+                },
+                CitationAnchor {
+                    source_index: 1,
+                    start: 0,
+                    end: 1,
+                },
+                CitationAnchor {
+                    source_index: 0,
+                    start: 0,
+                    end: 99,
+                },
+                CitationAnchor {
+                    source_index: 0,
+                    start: 2,
+                    end: 4,
+                },
+            ],
+        );
+        assert_eq!(
+            anchors,
+            vec![CitationAnchor {
+                source_index: 0,
+                start: 2,
+                end: 4,
+            }]
+        );
+    }
+
+    #[test]
+    fn legacy_text_content_decodes_without_citation_anchors() {
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "thread_id": Uuid::new_v4(),
+            "role": "assistant",
+            "content": { "type": "Text", "text": "legacy" },
+            "attachments": [],
+            "created_at": "2026-01-01T00:00:00Z"
+        }))
+        .expect("legacy message");
+        match message.content {
+            MessageContent::Text {
+                citation_anchors, ..
+            } => assert!(citation_anchors.is_empty()),
+            _ => panic!("expected text content"),
+        }
     }
 
     #[test]

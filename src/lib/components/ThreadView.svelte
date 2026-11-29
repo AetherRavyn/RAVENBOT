@@ -69,7 +69,9 @@
     type MentionToken,
   } from "$lib/chat/mentions";
   import SourceChips from "$lib/components/chat/SourceChips.svelte";
-  import { normalizeSources, type WebSource } from "$lib/sources";
+  import { normalizeSources, normalizeSourcesWithMap, type WebSource } from "$lib/sources";
+  import { resolveCitationAnchors } from "$lib/citations";
+  import type { CitationAnchor } from "$lib/types";
   import ThreadHITL from "$lib/components/chat/ThreadHITL.svelte";
   import ThreadComposer from "$lib/components/chat/ThreadComposer.svelte";
   import ThreadHeader from "$lib/components/chat/ThreadHeader.svelte";
@@ -580,7 +582,7 @@
     selectedThreadId = null;
     messages = [];
     streamingText = "";
-    streamingSources = [];
+    streamingSources = []; streamingCitationAnchors = [];
     streamingImages = [];
     // Drafts, attachments and parked decisions belong to the previous
     // conversation. Carrying them across a bot switch sent the wrong text or
@@ -856,10 +858,19 @@
   import ChatActionMarker from "$lib/components/chat/ChatActionMarker.svelte";
   import { t } from "$lib/i18n";
   import { sessionRole } from "$lib/sessionRole.svelte";
+  import { supportsExplicitHostedSearch } from "$lib/hostedSearch";
 
   let textareaRef = $state<HTMLTextAreaElement | null>(null);
 
   let deepSearchActive = $state(false);
+  let hostedSearchActive = $state(false);
+  const hostedSearchAvailable = $derived(
+    sessionRole.role !== "viewer"
+    && supportsExplicitHostedSearch(bot?.config?.model_provider, bot?.config?.model_id),
+  );
+  $effect(() => {
+    hostedSearchActive = hostedSearchAvailable && Boolean(bot?.config?.hosted_web_search);
+  });
   let thinkActive = $state(false);
   let copiedMessageId = $state<string | null>(null);
 
@@ -914,6 +925,7 @@
       null,
   );
   let streamingSources = $state<WebSource[]>([]);
+  let streamingCitationAnchors = $state<CitationAnchor[]>([]);
   // Live images produced by tools during the run (e.g. screenshots)
   let streamingImages = $state<{ name: string; data_url: string }[]>([]);
   // Which message is currently being read aloud (per-reply speaker button)
@@ -1029,6 +1041,7 @@
             break;
           case "clear":
             streamingText = "";
+            streamingCitationAnchors = [];
             // Close the current stretch rather than discarding it. Reasoning used
             // to ride the text channel, so this line is where the entire trace of
             // every tool-using turn went to die.
@@ -1104,12 +1117,19 @@
             actionMarkers = actionMarkers.slice();
             break;
           }
-          case "sources":
+          case "sources": {
             // The runtime sends the current bounded snapshot, not a delta.
             // Replacing it keeps numbering and provider-first order identical
             // to the persisted message after the run finishes.
-            streamingSources = normalizeSources(payload?.sources);
+            const normalized = normalizeSourcesWithMap(payload?.sources);
+            streamingSources = normalized.sources;
+            streamingCitationAnchors = resolveCitationAnchors(
+              payload?.citation_anchors,
+              streamingText,
+              normalized.sourceIndexMap,
+            );
             break;
+          }
           case "image":
             if (payload?.data_url) {
               streamingImages = [
@@ -1459,7 +1479,7 @@
     streamingText = "";
     streamingTool = null;
     actionMarkers = [];
-    streamingSources = []; streamingImages = [];
+    streamingSources = []; streamingCitationAnchors = []; streamingImages = [];
     if (bot) {
       refreshApprovals(bot.id);
       refreshQuestions(bot.id);
@@ -1782,7 +1802,7 @@
       pausedRunId = null;
       streamingText = "";
       streamingTool = null;
-      streamingSources = [];
+      streamingSources = []; streamingCitationAnchors = [];
       streamingImages = [];
       notify("Stopped the active run.", "success");
     } catch (e) {
@@ -1984,6 +2004,7 @@
           messageId: editingMessage.id,
           content: text,
           attachments: pendingAttachments.length ? pendingAttachments : undefined,
+          hostedWebSearch: hostedSearchAvailable && hostedSearchActive,
         });
         editingMessage = null;
       } else {
@@ -1992,6 +2013,7 @@
           content: text,
           attachments: pendingAttachments.length ? pendingAttachments : undefined,
           replyToId,
+          hostedWebSearch: hostedSearchAvailable && hostedSearchActive,
         });
       }
       replyingTo = null;
@@ -2023,7 +2045,7 @@
       sending = false;
       streamingText = "";
       streamingTool = null;
-      streamingSources = []; streamingImages = [];
+      streamingSources = []; streamingCitationAnchors = []; streamingImages = [];
       editingMessage = null;
       scrollToBottom();
 
@@ -2193,9 +2215,12 @@
     if (!selectedThreadId || sending || regenerating) return;
     regenerating = true;
     streamingText = "";
-    streamingSources = []; streamingImages = [];
+    streamingSources = []; streamingCitationAnchors = []; streamingImages = [];
     try {
-      await invoke("regenerate_message", { threadId: selectedThreadId });
+      await invoke("regenerate_message", {
+        threadId: selectedThreadId,
+        hostedWebSearch: hostedSearchAvailable && hostedSearchActive,
+      });
       await loadMessages(selectedThreadId);
     } catch (e) {
       console.error("Failed to regenerate:", e);
@@ -2207,7 +2232,7 @@
       streamingText = "";
       // `done` no longer clears the live side-buffers (it holds them until
       // commit); this is where a regenerate run drops them.
-      streamingSources = []; streamingImages = [];
+      streamingSources = []; streamingCitationAnchors = []; streamingImages = [];
       scrollToBottom();
       if (!voiceMode) {
         const last = messages[messages.length - 1];
@@ -2985,6 +3010,9 @@
             {@const rawContent = typeof message.content === "string" ? message.content : message.content?.text || JSON.stringify(message.content)}
             {@const hasChecklist = message.content?.type === "Checklist" || (typeof message.content === "object" && message.content?.items)}
             {@const messageSources = normalizeSources(message.content?.sources)}
+            {@const messageCitationAnchors = Array.isArray(message.content?.citation_anchors)
+              ? message.content.citation_anchors
+              : []}
             {@const messageImages = Array.isArray(message.attachments) ? message.attachments.filter((a: any) => a?.is_image && a?.data) : []}
             {@const messageMedia = Array.isArray(message.attachments) ? message.attachments.filter((a: any) => a?.data && !a?.is_image && /^(audio|video)\//i.test(a?.mime_type || "")) : []}
             {@const messageDocs = Array.isArray(message.attachments) ? message.attachments.filter((a: any) => a?.data && !a?.is_image && !/^(audio|video)\//i.test(a?.mime_type || "")) : []}
@@ -3068,6 +3096,8 @@
                 ? (emoji) => void reactToMessage(message, emoji)
                 : undefined}
               text={hasChecklist ? (message.content.text || "") : rawContent}
+              sources={messageSources}
+              citation_anchors={messageCitationAnchors}
               reasoning={typeof message.content === "object" && message.content !== null
                 ? (message.content.reasoning ?? null)
                 : null}
@@ -3245,6 +3275,8 @@
               <ChatMessageRow
                 isUser={false}
                 text={reveal.body}
+                sources={streamingSources}
+                citation_anchors={streamingCitationAnchors}
                 streamTail={reveal.tail}
                 showMeta={false}
                 ghost={isGhostContent(reveal.shown)}
@@ -3413,6 +3445,8 @@
         mentionItems={mentionItems}
         mentionIndex={mentionIndex}
         deepSearchActive={deepSearchActive}
+        hostedSearchAvailable={hostedSearchAvailable}
+        hostedSearchActive={hostedSearchActive}
         thinkActive={thinkActive}
         tempActive={tempActive}
         isListening={isListening}
@@ -3435,6 +3469,7 @@
         onMentionPick={chooseMention}
         onCancelEdit={cancelEditing}
         onToggleDeepSearch={() => (deepSearchActive = !deepSearchActive)}
+        onToggleHostedSearch={() => (hostedSearchActive = !hostedSearchActive)}
         onToggleThink={() => (thinkActive = !thinkActive)}
         onOpenGoal={openGoalDialog}
         onAttachFile={attachFile}

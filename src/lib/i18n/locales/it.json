@@ -212,6 +212,8 @@
     "open": "Apri immagine"
   },
   "thread": {
+    "hostedSearch": "Ricerca ospitata",
+    "hostedSearchHint": "Usa la ricerca web pubblica di OpenRouter per questa esecuzione (può aggiungere costi; massimo quattro ricerche).",
     "threads": "Conversazioni",
     "noThreads": "Nessuna conversazione",
     "welcome": "Inizia una conversazione con {{name}}",
@@ -333,6 +335,11 @@
     "you": "Tu"
   },
   "settings": {
+    "hostedSearch": "Ricerca web ospitata",
+    "hostedSearchEnable": "Consenti a OpenRouter di cercare fonti aggiornate sul web pubblico",
+    "hostedSearchHint": "La ricerca è disattivata per impostazione predefinita. OpenRouter può addebitare costi aggiuntivi; ogni esecuzione è limitata a quattro ricerche; ogni richiesta a due ricerche e cinque risultati totali.",
+    "hostedSearchUnsupported": "La ricerca ospitata è disponibile solo per OpenRouter in questa versione.",
+    "hostedSearchModelUnsupported": "Questo modello OpenRouter esegue ricerche sul Web per impostazione predefinita; RAVENBOT non può quindi garantire che la ricerca sia disattivata.",
     "title": "Impostazioni",
     "apiKeys": "Chiavi API",
     "apiKeysDesc": "Configura le chiavi API dei provider di modelli. Le chiavi usano il portachiavi del sistema quando disponibile, con un fallback nel database locale.",
@@ -2191,7 +2198,9 @@
     "artifact": "Artefatto",
     "artifactTip": "Apri nel pannello artefatti (canvas)",
     "reasoning": "🧠 Ragionamento",
-    "table": "Tabella"
+    "table": "Tabella",
+    "citationOpen": "Apri fonte {{number}}",
+    "citationTitle": "Apri fonte {{number}}: {{title}}"
   },
   "avatar": {
     "preview": "Anteprima identità agente",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "Critico"
   },
   "tasks": {
+    "hostedSearch": "Usa la ricerca web ospitata",
+    "hostedSearchHint": "OpenRouter può aggiungere costi di ricerca. Questa attività è limitata a quattro ricerche; ogni richiesta a due ricerche e cinque risultati totali.",
     "title": "Attività",
     "subtitle": "Lavoro in background che gli agenti hanno messo in coda, eseguito o completato nella flotta.",
     "empty": "Nessuna attività ancora.",

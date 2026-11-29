@@ -9,21 +9,10 @@
    */
   import { Globe } from "@lucide/svelte";
   import { t } from "$lib/i18n";
-  import { normalizeSources, validatedSourceUrl } from "$lib/sources";
+  import { normalizeSources, openSource } from "$lib/sources";
 
   let { sources = [] }: { sources: readonly unknown[] } = $props();
   const visibleSources = $derived(normalizeSources(sources));
-
-  async function openSource(rawUrl: string) {
-    const url = validatedSourceUrl(rawUrl);
-    if (!url) return;
-    try {
-      const { openUrl } = await import("@tauri-apps/plugin-opener");
-      await openUrl(url);
-    } catch (error) {
-      console.error("Failed to open source:", error);
-    }
-  }
 
   function domainOf(url: string): string {
     try {

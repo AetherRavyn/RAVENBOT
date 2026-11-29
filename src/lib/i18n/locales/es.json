@@ -212,6 +212,8 @@
     "open": "Abrir imagen"
   },
   "thread": {
+    "hostedSearch": "Búsqueda alojada",
+    "hostedSearchHint": "Usar la búsqueda web pública de OpenRouter para esta ejecución (puede añadir cargos; máximo cuatro búsquedas).",
     "threads": "Hilos",
     "noThreads": "Aún no hay hilos",
     "welcome": "Comienza una conversación con {{name}}",
@@ -333,6 +335,11 @@
     "you": "Tú"
   },
   "settings": {
+    "hostedSearch": "Búsqueda web alojada",
+    "hostedSearchEnable": "Permitir que OpenRouter busque fuentes actuales en la web pública",
+    "hostedSearchHint": "La búsqueda está desactivada por defecto. OpenRouter puede cobrar cargos adicionales; cada ejecución se limita a cuatro búsquedas; cada solicitud con dos búsquedas y cinco resultados totales.",
+    "hostedSearchUnsupported": "La búsqueda alojada solo está disponible para OpenRouter en esta versión.",
+    "hostedSearchModelUnsupported": "Este modelo de OpenRouter busca en la web por defecto, por lo que RAVENBOT no puede garantizar que la búsqueda esté desactivada.",
     "title": "Ajustes",
     "apiKeys": "Claves de API",
     "apiKeysDesc": "Configura las claves de API de los proveedores. Se usa el llavero del sistema cuando está disponible, con respaldo en la base de datos local.",
@@ -2094,7 +2101,9 @@
     "artifact": "Artefacto",
     "artifactTip": "Abrir en el panel de artefactos (lienzo)",
     "reasoning": "🧠 Razonamiento",
-    "table": "Tabla"
+    "table": "Tabla",
+    "citationOpen": "Abrir fuente {{number}}",
+    "citationTitle": "Abrir fuente {{number}}: {{title}}"
   },
   "avatar": {
     "preview": "Vista previa de identidad del agente",
@@ -2514,6 +2523,8 @@
     "budgetOverBadge": "Crítico"
   },
   "tasks": {
+    "hostedSearch": "Usar búsqueda web alojada",
+    "hostedSearchHint": "OpenRouter puede añadir cargos de búsqueda. Esta tarea se limita a cuatro búsquedas; cada solicitud con dos búsquedas y cinco resultados totales.",
     "title": "Tareas",
     "subtitle": "Trabajo en segundo plano que los agentes encolaron, ejecutaron o terminaron en la flota.",
     "empty": "Aún no hay tareas.",
