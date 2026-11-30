@@ -281,19 +281,17 @@ impl Skill for MakeSlidesSkill {
         };
         let theme = Theme::from_value(deck.theme.as_ref());
 
-        let root = context
-            .primary_dir()
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok())
-            .ok_or_else(|| SkillError::Execution("No workspace to write the deck into.".into()))?;
         let folder_arg = arguments
             .get("folder")
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty());
         let folder = match folder_arg {
             Some(raw) => context.resolve_path(raw)?,
-            None => root.join("deliverables").join(slugify(&title)),
+            None => context.resolve_path(&format!("deliverables/{}", slugify(&title)))?,
         };
+        if let Some(reason) = crate::safety::protected_path_reason(&folder, &context.working_dirs) {
+            return Err(SkillError::PermissionDenied(reason));
+        }
         std::fs::create_dir_all(&folder).map_err(|error| SkillError::Io(error.to_string()))?;
 
         let mut images: Vec<PathBuf> = Vec::with_capacity(deck.slides.len());
@@ -467,6 +465,30 @@ mod tests {
             "{error:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_output_cannot_follow_a_symlink_into_protected_state() {
+        let root = std::env::temp_dir().join(format!("rb-slides-link-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("accounts")).unwrap();
+        std::os::unix::fs::symlink(root.join("accounts"), root.join("deliverables")).unwrap();
+        let error = MakeSlidesSkill::new()
+            .execute(
+                &context(&root),
+                serde_json::json!({
+                    "title": "Deck",
+                    "slides": [{"layout": "title", "title": "Deck"}]
+                }),
+            )
+            .await
+            .expect_err("protected symlink output must be refused");
+        assert!(
+            matches!(error, SkillError::PermissionDenied(_)),
+            "{error:?}"
+        );
+        assert!(!root.join("accounts/deck").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

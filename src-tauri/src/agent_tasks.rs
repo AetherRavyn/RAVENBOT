@@ -390,6 +390,7 @@ async fn run_claimed_task(
         match policy {
             "allow_all" => runtime.allow_approvals_for_run(run.id, true),
             "review" => runtime.review_approvals_for_run(run.id, true),
+            "autonomous" => runtime.autonomous_approvals_for_run(run.id, true),
             _ => {}
         }
     }

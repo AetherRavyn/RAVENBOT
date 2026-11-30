@@ -355,7 +355,19 @@ impl SandboxRunner {
         args: &[String],
         cwd: Option<&Path>,
     ) -> Result<Command, String> {
-        self.build_command(program, args, cwd, false)
+        self.build_command(program, args, cwd, false, None)
+    }
+
+    /// Build a command with a stable container name for callers that must
+    /// explicitly stop a daemon-owned Docker container after a timeout.
+    pub fn command_named(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        container_name: Option<&str>,
+    ) -> Result<Command, String> {
+        self.build_command(program, args, cwd, false, container_name)
     }
 
     /// Build a command for an application-owned renderer (Pandoc, rsvg-convert)
@@ -368,7 +380,7 @@ impl SandboxRunner {
         args: &[String],
         cwd: Option<&Path>,
     ) -> Result<Command, String> {
-        self.build_command(program, args, cwd, true)
+        self.build_command(program, args, cwd, true, None)
     }
 
     fn build_command(
@@ -377,6 +389,7 @@ impl SandboxRunner {
         args: &[String],
         cwd: Option<&Path>,
         trusted: bool,
+        container_name: Option<&str>,
     ) -> Result<Command, String> {
         let explicit_host = self.config.tier == SandboxTier::Host;
         let unsandboxed_opt_in = std::env::var("RAVENBOT_ALLOW_UNSANDBOXED")
@@ -432,7 +445,7 @@ impl SandboxRunner {
             }
             SandboxBackend::Docker(docker) => {
                 let mut cmd = Command::new(docker);
-                self.apply_docker_args(&mut cmd, cwd);
+                self.apply_docker_args(&mut cmd, cwd, container_name);
                 cmd.arg("--entrypoint")
                     .arg("/bin/sh")
                     .arg(self.docker_image())
@@ -479,7 +492,12 @@ impl SandboxRunner {
     }
 
     #[cfg(unix)]
-    fn apply_docker_args(&self, cmd: &mut Command, cwd: Option<&Path>) {
+    fn apply_docker_args(
+        &self,
+        cmd: &mut Command,
+        cwd: Option<&Path>,
+        container_name: Option<&str>,
+    ) {
         use std::os::unix::fs::MetadataExt;
         cmd.args([
             "run",
@@ -495,6 +513,9 @@ impl SandboxRunner {
             "--env",
             "TMPDIR=/tmp",
         ]);
+        if let Some(name) = container_name {
+            cmd.args(["--name", name]);
+        }
 
         let limits = &self.config.resource_limits;
         if limits.max_memory_mb != u64::MAX {
@@ -574,7 +595,13 @@ impl SandboxRunner {
     }
 
     #[cfg(not(unix))]
-    fn apply_docker_args(&self, _cmd: &mut Command, _cwd: Option<&Path>) {}
+    fn apply_docker_args(
+        &self,
+        _cmd: &mut Command,
+        _cwd: Option<&Path>,
+        _container_name: Option<&str>,
+    ) {
+    }
 
     fn apply_bwrap_args(&self, cmd: &mut Command, cwd: Option<&Path>) {
         cmd.arg("--die-with-parent");
@@ -999,6 +1026,33 @@ mod tests {
 
         runner.config.network_policy = NetworkPolicy::permissive();
         assert!(runner.seatbelt_profile(None).contains("(allow network*)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_commands_can_be_named_for_explicit_cleanup() {
+        let runner = SandboxRunner {
+            config: SandboxConfig {
+                tier: SandboxTier::Docker,
+                ..Default::default()
+            },
+            backend: SandboxBackend::Docker(PathBuf::from("docker")),
+        };
+        let command = runner
+            .command_named(
+                "sh",
+                &["-c".to_string(), "true".to_string()],
+                None,
+                Some("ravenbot-task-test"),
+            )
+            .expect("named docker command");
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        let name_at = args.iter().position(|arg| arg == "--name").unwrap();
+        assert_eq!(args[name_at + 1], "ravenbot-task-test");
     }
 
     #[test]

@@ -300,16 +300,21 @@ instead of a path buried in a paragraph.
 The default posture is useful autonomy, not blind autonomy:
 
 - Reads, writes, builds, tests, and safe shell work proceed.
-- A workspace-aware denylist blocks destructive disk, database, git-history, and
-  out-of-workspace commands before an approval card is ever shown.
+- A workspace-aware denylist hard-blocks disk/device wipes, root/home/system
+  destruction, administrator escalation, protected RAVENBOT state and commands
+  that leave the office. Scoped destructive or outward-facing work gets a
+  distinct **Critical** confirmation instead.
 - A global inbox collects pending approvals and questions across every agent;
   the sidebar's **Waiting on me** filter reads the same live source, so a parked
   run is still discoverable after a reload.
-- Unattended office, routine and channel runs use **Review**: reads and low-risk
-  writes proceed, high-risk tools park for a person, and destructive operations
-  are refused before a card is created.
+- Office graph nodes use **Autonomous**: normal reads, edits, builds, tests,
+  preflighted project tasks and browser observation/navigation run without cards.
+  Critical actions, browser mutations, unknown shell/connector tools and
+  host-control mutations park for a person.
+  Routines, channel tasks and standalone graphs keep **Review**.
 - Destructive operations require an explicit decision in `Ask` mode; `Auto`
-  gates high-risk calls; `Full` is the deliberate opt-in.
+  gates high-risk calls; `Full` is the deliberate opt-in. The office boundary is
+  specified in [`docs/OFFICE-AUTONOMY.md`](docs/OFFICE-AUTONOMY.md).
 - The approval, question, and budget-confirmation waits all honor cancel and
   pause within 400 ms. Pausing parks a resumable run with a checkpoint.
 - Budgets are checked before every model round. A provider circuit breaker stops

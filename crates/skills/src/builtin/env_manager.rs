@@ -122,6 +122,9 @@ fn confine_path(
 ) -> Result<(), SkillError> {
     let raw = args.get(key).and_then(|v| v.as_str()).unwrap_or(default);
     let resolved = ctx.resolve_path(raw)?;
+    if let Some(reason) = crate::safety::protected_path_reason(&resolved, &ctx.working_dirs) {
+        return Err(SkillError::PermissionDenied(reason));
+    }
     if let Some(obj) = args.as_object_mut() {
         obj.insert(
             key.to_string(),

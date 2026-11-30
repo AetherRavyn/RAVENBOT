@@ -114,6 +114,18 @@ impl Skill for PackageManagerSkill {
         }
 
         let cmd = self.build_command(&manager, action, &packages, global)?;
+        if let Some(reason) = crate::safety::forbidden_command_reason(&cmd, &ctx.working_dirs) {
+            return Ok(SkillResult::failure(format!(
+                "Blocked by RAVENBOT's safety denylist: {reason}. The package operation was not executed."
+            )));
+        }
+        if !ctx.critical_approved {
+            if let Some(reason) = crate::safety::dangerous_command_reason(&cmd, &ctx.working_dirs) {
+                return Ok(SkillResult::failure(format!(
+                    "Blocked by RAVENBOT's safety denylist: {reason}. The package operation was not executed."
+                )));
+            }
+        }
 
         let mut command = crate::exec::runner_for(ctx)
             .command("sh", &["-c".to_string(), cmd], Some(&dir))
@@ -203,6 +215,11 @@ impl PackageManagerSkill {
                     "Invalid package name {p:?}: use letters, digits, and . _ - + @ / only."
                 )));
             }
+        }
+        if manager == "apt" && matches!(action, "install" | "update") {
+            return Err(SkillError::PermissionDenied(
+                "Administrator package operations are blocked for agents. Install packages in a project-local environment instead.".to_string(),
+            ));
         }
         let pkgs = packages
             .iter()

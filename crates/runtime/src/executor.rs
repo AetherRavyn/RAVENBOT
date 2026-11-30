@@ -1015,11 +1015,15 @@ impl GraphExecutor {
             run
         };
 
-        // Office nodes run unattended. Reads and low-stakes writes proceed;
-        // high-risk tools park on the attention card, and the hard safety
-        // policy refuses destructive shell/database/file operations before a
-        // card is created. This is per-run and cannot leak into another node.
-        runtime.review_approvals_for_run(run.id, true);
+        // Only office nodes get the autonomous policy. Standalone graphs keep
+        // the existing unattended Review behavior, even though they use the
+        // same executor. Office reads/writes/builds/tests run without cards;
+        // critical actions park and root/machine destruction stays forbidden.
+        if office_id.is_some() {
+            runtime.autonomous_approvals_for_run(run.id, true);
+        } else {
+            runtime.review_approvals_for_run(run.id, true);
+        }
         // Bound each node by *progress*, not wall clock. A node that is still
         // streaming tokens or running tools should be allowed to finish; a node
         // whose heartbeat stopped is the one to stop. The hard cap is a final
@@ -1097,7 +1101,11 @@ impl GraphExecutor {
                 Err(crate::RuntimeError::TaskFailed(stalled))
             }
         };
-        runtime.review_approvals_for_run(run.id, false);
+        if office_id.is_some() {
+            runtime.autonomous_approvals_for_run(run.id, false);
+        } else {
+            runtime.review_approvals_for_run(run.id, false);
+        }
 
         // Get the response
         let messages = ravenbot_db::queries::MessageQueries::list_by_thread(db.pool(), thread_id)

@@ -261,7 +261,11 @@ const fixtures: Record<string, unknown> = {
   get_lsp_config: null,
 };
 
-export async function installVisualMocks(page: Page): Promise<void> {
+export async function installVisualMocks(
+  page: Page,
+  overrides: Record<string, unknown> = {},
+): Promise<void> {
+  const mergedFixtures = { ...fixtures, ...overrides };
   await page.addInitScript((data) => {
     const state = { eventId: 0 };
     const invoke = async (command: string, args: Record<string, unknown> = {}) => {
@@ -293,5 +297,5 @@ export async function installVisualMocks(page: Page): Promise<void> {
       value: { unregisterListener: () => {} },
     });
     window.localStorage.setItem("raven.onboarding.language", "1");
-  }, { fixtures, messages, officeMessages });
+  }, { fixtures: mergedFixtures, messages, officeMessages });
 }

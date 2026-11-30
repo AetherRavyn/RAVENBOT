@@ -113,8 +113,9 @@ only on Submit. Old rows without a `kind` fall back to the question card.
 
 - The header has an icon badge, a small role label, a title, and a status chip.
 - A high-stakes approval changes the icon, chip, border, and adds the existing
-  high-stakes sentence. It does not turn the whole card red; the decision stays
-  readable.
+  high-stakes sentence. A **Critical** approval uses the stronger danger token
+  on the icon, chip, border and explanatory note. Neither turns the whole card
+  red; the decision stays readable.
 - The argument preview is a bounded monospace surface, not a wall of JSON. The
   command, path, URL, or query is shown first.
 - Allow is the light primary button. Deny is an outlined danger button. The run
@@ -300,8 +301,9 @@ use the existing fleet order.
   hex/Tailwind/CSS colour literals are baselined per file; new or increased
   counts fail. It runs as part of `npm run check` and CI.
 - `tests/visual/surfaces.pw.ts` — Playwright snapshots for the theme palette,
-  provider settings, agent chat, office workspace, New task composer and custom
-  sidebar sections, with deterministic Tauri fixtures and reduced motion.
+  provider settings, agent chat, critical approval card, critical Attention item,
+  office workspace, New task composer and custom sidebar sections, with
+  deterministic Tauri fixtures and reduced motion.
 - `sidebarGroups.test.ts`, `sidebarOrganization.test.ts` and
   `Sidebar.sections.dom.test.ts` — precedence, section-local ordering, atomic
   move payloads, CRUD/collapse, empty drop targets, rollback, role gating and axe.
@@ -313,7 +315,8 @@ use the existing fleet order.
 - `type-scale.test.ts` — the 11px floor and the allowed size scale.
 - `no-component-styles.test.ts` — all styling stays in global CSS.
 - `no-inline-comments.test.ts` — template comments cannot add stray text.
-- `ApprovalCard.dom.test.ts` — risk tone, summary, allow/deny, busy state.
+- `ApprovalCard.dom.test.ts` — high/critical risk tone, summary, allow/deny and
+  busy state; `AttentionInbox.dom.test.ts` covers critical approval danger tone.
 - `QuestionCard.dom.test.ts` — chips, typed answer, closed choice, empty submit.
 - `InteractionBlock.dom.test.ts` — fallback question, confirm values, hold,
   multi-select, required form fields.

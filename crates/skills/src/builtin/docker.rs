@@ -113,10 +113,19 @@ fn validate(ctx: &SkillContext, extra: &[String]) -> Result<(), String> {
             || value == "--pid=host"
             || value == "--ipc=host"
             || value == "--userns=host"
+            || value == "--network=host"
             || value.starts_with("--device")
             || value.contains("docker.sock")
     }) {
         return Err("privileged containers, host namespaces, devices, and the Docker socket are not allowed".to_string());
+    }
+    if lower.windows(2).any(|pair| {
+        matches!(
+            pair[0].as_str(),
+            "--pid" | "--ipc" | "--userns" | "--network"
+        ) && pair[1] == "host"
+    }) {
+        return Err("host namespaces and host networking are not allowed".to_string());
     }
 
     for spec in volume_specs(extra) {
@@ -126,10 +135,17 @@ fn validate(ctx: &SkillContext, extra: &[String]) -> Result<(), String> {
             continue;
         }
         let source = Path::new(source);
-        let inside = ctx.working_dirs.iter().any(|root| source.starts_with(root));
-        if !inside || source == Path::new("/") {
+        let resolved = ctx
+            .resolve_path(&source.to_string_lossy())
+            .map_err(|error| {
+                format!(
+                    "docker bind mount '{}' is outside the office workspace: {error}",
+                    source.display()
+                )
+            })?;
+        if resolved == Path::new("/") || !ctx.contains(&resolved) {
             return Err(format!(
-                "docker bind mount '{}' is outside the office workspace",
+                "docker bind mount '{}' resolves outside the office workspace",
                 source.display()
             ));
         }
@@ -267,6 +283,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_mounts_cannot_escape_the_workspace() {
+        let root = std::env::temp_dir().join(format!("rb-docker-link-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let link = root.join("escape");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let ctx = context(&root);
+        assert!(validate(
+            &ctx,
+            &split_args(&format!("-v {}:/host alpine", link.display())).unwrap()
+        )
+        .is_err());
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn host_mounts_outside_the_workspace_are_refused() {
         let root = std::env::temp_dir().join(format!("rb-docker-{}", Uuid::new_v4()));
@@ -283,5 +316,8 @@ mod tests {
             &split_args(&format!("-v {}:/work alpine", root.join("build").display())).unwrap()
         )
         .is_ok());
+        assert!(validate(&ctx, &split_args("--ipc host alpine").unwrap()).is_err());
+        assert!(validate(&ctx, &split_args("--userns host alpine").unwrap()).is_err());
+        assert!(validate(&ctx, &split_args("--network host alpine").unwrap()).is_err());
     }
 }

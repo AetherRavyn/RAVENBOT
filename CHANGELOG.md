@@ -4,6 +4,42 @@ All notable changes to RAVENBOT are documented here.
 
 ## 0.3.0 — 2026-11-29
 
+### Office autonomy and critical approvals
+
+- **Normal work runs uninterrupted.** Office graph nodes auto-run reads, edits,
+  builds, tests, preflighted package/Make tasks, local git and browser
+  observation/navigation.
+  Routines, channel tasks, 1:1 chat and standalone graphs keep their existing
+  approval policies.
+- **Critical means critical.** Scoped destructive/outward-facing actions,
+  mutating SQL, remote shell execution, container builds/runs, browser and
+  host-control mutations, unknown shell commands and high-risk connectors get a
+  distinct danger card. Chat and Attention share the treatment in all twelve
+  locales.
+- **Root and machine actions stay blocked.** Device wipes, administrator
+  escalation, protected RAVENBOT state, workspace escapes, implicit SSH/rsync
+  config, detached containers/services and unverifiable wrappers never become
+  approvable. Filesystem aliases and patch formats use the same protected-path
+  boundary.
+- **Approvals bind to the operation.** Shell calls are reclassified from their
+  actual cwd after a decision; project tasks carry the resolved command/recipe
+  and a SHA-256 fingerprint of the manifest, referenced scripts, permission bits,
+  symlink targets and workspace-resolved executables, including inherited
+  workspace `PATH` and ancestor `node_modules/.bin` entries. Variable expansion,
+  incomplete closures and session/daemon escape are refused, and the snapshot is
+  rechecked under the global mutation lock before spawn. Autonomous project tasks
+  stay in the foreground in a dedicated process group; Docker-tier tasks also get
+  a unique container name. Every remaining process or container is confirmed gone
+  before the lock is released. Durable tasks use one validated, locked workspace.
+  Delegated/task children inherit policy, confinement and sandbox restrictions,
+  never the parent's per-call approval.
+- **Coverage.** Normal/no-card, critical allow/deny, forbidden/audit, task
+  preflight/TOCTOU, PATH/mode fingerprinting, process-group/container cleanup,
+  SQL-dialect/exec-comment/include, alias, standalone-graph, shell-adversarial and
+  connector allowlist tests; twelve-locale parity plus critical chat/Attention
+  DOM and Playwright snapshots. See
+  [`docs/OFFICE-AUTONOMY.md`](docs/OFFICE-AUTONOMY.md).
+
 ### Explicit hosted web search and inline citations
 
 - **Explicit and cost-bounded.** Owners can set an agent default; owners and

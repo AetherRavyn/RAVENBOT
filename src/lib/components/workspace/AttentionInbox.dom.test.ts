@@ -27,6 +27,21 @@ const items: AttentionItem[] = [
     created_at: "2026-11-09T11:59:00.000Z",
   },
   {
+    id: "approval-critical",
+    kind: "approval",
+    bot_id: "bot-1",
+    bot_name: "Scout",
+    thread_id: "thread-1",
+    office_id: "office-1",
+    office_name: "Acme",
+    title: "Delete production data",
+    detail: "shell_exec — psql -c 'DROP DATABASE app'",
+    risk: "critical",
+    state: "pending",
+    question_kind: null,
+    created_at: "2026-11-09T11:58:30.000Z",
+  },
+  {
     id: "question-1",
     kind: "question",
     bot_id: "bot-1",
@@ -111,6 +126,14 @@ describe("AttentionInbox", () => {
     expect(queryByText("Which database?")).toBeNull();
     expect(queryByText("Queued office message")).toBeNull();
     expect(queryByText("Office budget warning")).toBeNull();
+  });
+
+  it("marks critical approvals as danger instead of ordinary open work", async () => {
+    const { getByText } = render(AttentionInbox);
+    await waitFor(() => expect(getByText("Delete production data")).toBeTruthy());
+    const row = getByText("Delete production data").closest("button");
+    expect(row?.textContent).toContain("Critical");
+    expect(row?.querySelector("span")?.className).toContain("danger-soft");
   });
 
   it("shows budget alerts with spend, threshold, and office hand-off", async () => {

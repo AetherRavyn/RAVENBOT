@@ -99,9 +99,11 @@ This section describes the code in this repository, not the roadmap.
 
 - Interactive agents default to `Ask`: high-risk tools park on an Allow/Deny
   card.
-- Attended office/routine/channel runs use a per-run **Review** policy: a
-  high-risk tool still gates even for a `Full` bot, and delegated children
-  inherit the policy. An interactive `Full` bot keeps its explicit choice.
+- Office graph nodes use a per-run **Autonomous** policy: normal workspace work
+  runs without cards, while critical destructive/outward-facing actions and
+  unknown high-risk connectors still gate. Routines and channel tasks keep
+  **Review**. Delegated/task children inherit the policy and confinement, never
+  the parent's per-call approval. An interactive `Full` bot keeps its choice.
 - Office autonomy is opt-in: an office without an explicit toggle does not run
   autonomous cycles.
 - The global kill switch pauses all runs. It is in-memory; restarting clears it.

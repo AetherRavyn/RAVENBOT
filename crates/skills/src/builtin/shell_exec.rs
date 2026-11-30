@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use ravenbot_core::{Permission, SandboxTier};
+use std::path::Path;
 
 use crate::traits::{Skill, SkillContext, SkillError, SkillResult};
 
@@ -85,22 +86,40 @@ impl Skill for ShellExecSkill {
             .get("command")
             .and_then(|v| v.as_str())
             .ok_or_else(|| SkillError::InvalidArguments("Missing 'command' field".to_string()))?;
+        let cwd = match arguments.get("cwd").and_then(|v| v.as_str()) {
+            Some(raw) => Some(context.resolve_path(raw)?),
+            None => context.primary_dir().map(Path::to_path_buf),
+        };
+        let mut safety_roots = context.working_dirs.clone();
+        if let Some(cwd) = &cwd {
+            safety_roots.retain(|root| root != cwd);
+            safety_roots.insert(0, cwd.clone());
+        }
 
-        // Office agents run autonomously. This denylist is the hard boundary:
-        // a machine-destructive command is refused before the sandbox sees it,
-        // regardless of approval mode.
-        if let Some(reason) =
-            crate::safety::dangerous_command_reason(command, &context.working_dirs)
-        {
+        // Machine/root destruction is never approvable. Scoped destructive
+        // commands run only when this exact call carries critical approval.
+        if let Some(reason) = crate::safety::forbidden_command_reason(command, &safety_roots) {
             return Ok(SkillResult::failure(format!(
-                "Blocked by RAVENBOT's safety denylist: {reason}. The command was not executed. Choose a non-destructive action or work inside the office workspace."
+                "Blocked by RAVENBOT's safety denylist: {reason}. The command was not executed."
             )));
+        }
+        if !context.critical_approved {
+            if let Some(reason) = crate::safety::dangerous_command_reason(command, &safety_roots) {
+                return Ok(SkillResult::failure(format!(
+                    "Blocked by RAVENBOT's safety denylist: {reason}. The command was not executed. Choose a non-destructive action or work inside the office workspace."
+                )));
+            }
+        } else if crate::safety::critical_command_reason(command, &safety_roots).is_none() {
+            return Ok(SkillResult::failure(
+                "Critical approval no longer matches this command. The command was not executed; request a fresh decision."
+                    .to_string(),
+            ));
         }
 
         // Tool discipline, not safety: a whole-machine `find /` burns the
         // round budget without producing an artifact. The workspace tools
         // (`file_tree`, `code_search`) answer the same question cheaply.
-        if let Some(reason) = crate::safety::wasteful_scan_reason(command, &context.working_dirs) {
+        if let Some(reason) = crate::safety::wasteful_scan_reason(command, &safety_roots) {
             let roots = context
                 .working_dirs
                 .iter()
@@ -111,8 +130,6 @@ impl Skill for ShellExecSkill {
                 "Blocked by tool policy: {reason}. Work inside {roots} and use file_tree for paths or code_search for content. The command was not executed."
             )));
         }
-
-        let cwd_arg = arguments.get("cwd").and_then(|v| v.as_str());
 
         let timeout = arguments
             .get("timeout")
@@ -133,10 +150,6 @@ impl Skill for ShellExecSkill {
         // even though the path is inside the office.
         let runner = crate::exec::runner_from_tier(tier, &context.working_dirs);
 
-        let cwd = match cwd_arg {
-            Some(arg) => Some(context.resolve_path(arg)?),
-            None => context.primary_dir().map(|p| p.to_path_buf()),
-        };
         let args = vec!["-c".to_string(), command.to_string()];
         let mut cmd = runner
             .command("sh", &args, cwd.as_deref())
@@ -298,6 +311,40 @@ mod tests {
         assert!(!build.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_targets_are_checked_from_the_requested_cwd() {
+        let skill = ShellExecSkill::new();
+        let first = std::env::temp_dir().join(format!("rb-cwd-first-{}", Uuid::new_v4()));
+        let second = std::env::temp_dir().join(format!("rb-cwd-second-{}", Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("rb-cwd-outside-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".bashrc"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, second.join("escape")).unwrap();
+        let context = ctx(SandboxTier::Host).with_working_dirs(vec![first.clone(), second.clone()]);
+
+        let blocked = skill
+            .execute(
+                &context,
+                serde_json::json!({"command": "rm escape/.bashrc", "cwd": second.to_string_lossy()}),
+            )
+            .await
+            .expect("execute");
+        assert!(
+            !blocked.success,
+            "a cwd-relative symlink escape must be refused"
+        );
+        assert!(
+            outside.join(".bashrc").exists(),
+            "the outside file must remain"
+        );
+        let _ = std::fs::remove_dir_all(second);
+        let _ = std::fs::remove_dir_all(outside);
+        let _ = std::fs::remove_dir_all(first);
     }
 
     #[tokio::test]

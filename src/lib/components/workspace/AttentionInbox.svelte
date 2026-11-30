@@ -201,6 +201,7 @@
       <div class="space-y-2">
         {#each filtered as item (item.kind + ":" + item.id)}
           {@const Icon = iconOf(item)}
+          {@const criticalApproval = item.kind === "approval" && item.risk === "critical"}
           {@const highRisk = item.kind === "approval" && item.risk === "high"}
           {@const criticalAlert = item.kind === "alert" && item.state === "critical"}
           {@const warningAlert = item.kind === "alert" && item.state === "warning"}
@@ -210,7 +211,7 @@
             onclick={() => openItem(item)}
           >
             <span
-              class="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border {criticalAlert
+              class="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border {criticalAlert || criticalApproval
                 ? 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-text)]'
                 : highRisk || warningAlert
                   ? 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning-text)]'
@@ -233,9 +234,9 @@
             </span>
 
             <span class="flex shrink-0 flex-col items-end gap-1.5">
-              {#if criticalAlert}
+              {#if criticalAlert || criticalApproval}
                 <span class="inline-flex h-5 items-center rounded-full border border-[var(--danger-border)] bg-[var(--danger-soft)] px-1.5 text-[11px] font-mono text-[var(--danger-text)]">
-                  {t("attention.budgetOverBadge")}
+                  {criticalApproval ? t("thread.criticalStakesChip") : t("attention.budgetOverBadge")}
                 </span>
               {:else if highRisk || warningAlert}
                 <span class="inline-flex h-5 items-center rounded-full border border-[var(--warning-border)] bg-[var(--warning-soft)] px-1.5 text-[11px] font-mono text-[var(--warning-text)]">

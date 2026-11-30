@@ -292,15 +292,35 @@ fn expand_home(path: &str) -> std::path::PathBuf {
 /// the office. The RAVENBOT data root is rejected for the same reason — it
 /// contains the database and signing keys.
 fn safe_workspace_root(path: &std::path::Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
     let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = candidate.to_string_lossy();
     if text == "/" {
         return false;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            let home = std::path::PathBuf::from(home);
-            if candidate == home {
+    let home_raw = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    if let Some(home_raw) = home_raw.filter(|home| !home.trim().is_empty()) {
+        let home = std::path::PathBuf::from(home_raw);
+        let home = std::fs::canonicalize(&home).unwrap_or(home);
+        if candidate == home {
+            return false;
+        }
+        if let Ok(relative) = candidate.strip_prefix(&home) {
+            if relative.components().next().is_some_and(|component| {
+                matches!(
+                    component,
+                    std::path::Component::Normal(name)
+                        if name.to_string_lossy().starts_with('.')
+                            || matches!(
+                                name.to_string_lossy().as_ref(),
+                                "credentials" | "AppData" | "Library"
+                            )
+                )
+            }) {
                 return false;
             }
         }
@@ -310,21 +330,41 @@ fn safe_workspace_root(path: &std::path::Path) -> bool {
     if candidate == data_root || data_root.starts_with(&candidate) {
         return false;
     }
-    !matches!(
-        text.as_ref(),
-        "/bin"
-            | "/boot"
-            | "/dev"
-            | "/etc"
-            | "/lib"
-            | "/lib64"
-            | "/proc"
-            | "/run"
-            | "/sbin"
-            | "/sys"
-            | "/usr"
-            | "/var"
-    )
+    if let Ok(relative) = candidate.strip_prefix(&data_root) {
+        let first = relative.components().next();
+        if !matches!(
+            first,
+            Some(std::path::Component::Normal(name))
+                if matches!(name.to_string_lossy().as_ref(), "projects" | "worktrees" | "agents")
+        ) {
+            return false;
+        }
+    }
+    ![
+        "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys",
+        "/usr", "/var", "/root",
+    ]
+    .iter()
+    .any(|root| candidate.starts_with(root))
+}
+
+/// Office tasks may use shared project/worktree roots, never private agent or
+/// RAVENBOT state directories beneath the data root.
+fn safe_office_task_workspace_root(path: &std::path::Path) -> bool {
+    if !safe_workspace_root(path) {
+        return false;
+    }
+    let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let data_root = ravenbot_core::raven_root();
+    let data_root = std::fs::canonicalize(&data_root).unwrap_or(data_root);
+    if let Ok(relative) = candidate.strip_prefix(&data_root) {
+        return matches!(
+            relative.components().next(),
+            Some(std::path::Component::Normal(name))
+                if matches!(name.to_string_lossy().as_ref(), "projects" | "worktrees")
+        );
+    }
+    true
 }
 
 /// Runtime errors
@@ -385,6 +425,10 @@ pub enum RunApprovalPolicy {
     /// remote client or notification channel; an unattended office does not
     /// silently get `Full` just because nobody is looking at the window.
     Review,
+    /// Office graph node: ordinary work runs without cards. Only critical
+    /// destructive/outward-facing actions park for confirmation; root/machine
+    /// destruction remains forbidden.
+    Autonomous,
 }
 
 fn approval_mode_for(
@@ -400,6 +444,7 @@ fn approval_mode_for(
     }
     match policy {
         Some(RunApprovalPolicy::Review) => ravenbot_core::ApprovalMode::Auto,
+        Some(RunApprovalPolicy::Autonomous) => ravenbot_core::ApprovalMode::Full,
         _ => bot_mode,
     }
 }
@@ -446,13 +491,51 @@ fn tool_needs_approval(
     }
 }
 
+/// High-risk tools that remain normal autonomous office work. Anything not
+/// named here fails closed to a critical card; a connector/plugin cannot become
+/// silently autonomous merely by reporting `SkillRisk::High`.
+fn autonomous_high_risk_is_normal(name: &str, args: &serde_json::Value) -> bool {
+    let action = args.get("action").and_then(|value| value.as_str());
+    match name {
+        "file_write" | "file_edit" | "code_edit" | "shell_exec" | "task_runner" | "git"
+        | "browser_dom" | "make_document" | "make_slides" | "delegate" => true,
+        "docker" => matches!(action, Some("ps" | "images" | "logs")),
+        "http_request" => args
+            .get("method")
+            .and_then(|value| value.as_str())
+            .is_none_or(|method| method.eq_ignore_ascii_case("GET")),
+        "api_tester" => {
+            action == Some("health_check")
+                || (action == Some("request")
+                    && args
+                        .get("method")
+                        .and_then(|value| value.as_str())
+                        .is_none_or(|method| {
+                            matches!(
+                                method.to_ascii_uppercase().as_str(),
+                                "GET" | "HEAD" | "OPTIONS"
+                            )
+                        }))
+        }
+        "package_manager" => {
+            matches!(
+                action,
+                Some("search" | "list" | "outdated" | "info" | "audit")
+            )
+        }
+        "ssh_remote" => matches!(action, Some("test" | "copy_from")),
+        "list_agents" | "read_agent" | "list_routines" => true,
+        "start_task" | "message_task" | "await_event" | "list_waits" => true,
+        _ => false,
+    }
+}
+
 /// Which write lock a tool call needs, if any.
 ///
-/// File tools serialize per target path; anything that can mutate arbitrary
-/// state (shell, git, Docker, database, package managers, remote SSH) takes the
-/// single global key. Read-only tools return `None` and keep running in
-/// parallel with everything else.
-fn tool_write_key(name: &str, args: &serde_json::Value) -> Option<String> {
+/// Mutating tools take the single global key. This also keeps file edits from
+/// changing a project task or script between its fingerprint check and process
+/// spawn. Read-only tools return `None` and keep running in parallel.
+fn tool_write_key(name: &str, _args: &serde_json::Value) -> Option<String> {
     const GLOBAL: &[&str] = &[
         "shell_exec",
         "git",
@@ -483,18 +566,11 @@ fn tool_write_key(name: &str, args: &serde_json::Value) -> Option<String> {
             | "make_document"
             | "make_slides"
     );
-    if !file_tool {
-        return None;
+    if file_tool {
+        Some("global".to_string())
+    } else {
+        None
     }
-    let path = ["path", "file_path", "output", "output_path"]
-        .iter()
-        .find_map(|key| args.get(*key).and_then(|value| value.as_str()))
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    Some(match path {
-        Some(path) => format!("path:{path}"),
-        None => "global".to_string(),
-    })
 }
 
 /// Keeps a run's heartbeat fresh while one long call is in flight.
@@ -2328,7 +2404,8 @@ impl Runtime {
     }
 
     /// Enable/disable headless auto-allow for one specific run. Prefer
-    /// [`Self::review_approvals_for_run`] for office nodes and routines.
+    /// [`Self::autonomous_approvals_for_run`] for office nodes and
+    /// [`Self::review_approvals_for_run`] for routines/channel tasks.
     pub fn allow_approvals_for_run(&self, run_id: Uuid, allow: bool) {
         self.set_run_approval_policy(run_id, allow.then_some(RunApprovalPolicy::AllowAll));
     }
@@ -2338,6 +2415,13 @@ impl Runtime {
     /// refuses destructive shell/database/file operations before that point.
     pub fn review_approvals_for_run(&self, run_id: Uuid, review: bool) {
         self.set_run_approval_policy(run_id, review.then_some(RunApprovalPolicy::Review));
+    }
+
+    /// Office nodes run ordinary work autonomously and park only critical
+    /// destructive/outward-facing actions. Forbidden root/machine actions stay
+    /// blocked even if a critical card is allowed.
+    pub fn autonomous_approvals_for_run(&self, run_id: Uuid, autonomous: bool) {
+        self.set_run_approval_policy(run_id, autonomous.then_some(RunApprovalPolicy::Autonomous));
     }
 
     pub fn set_run_approval_policy(&self, run_id: Uuid, policy: Option<RunApprovalPolicy>) {
@@ -2366,7 +2450,7 @@ impl Runtime {
     fn auto_allow_for(&self, run_id: Uuid) -> bool {
         match self.approval_policy_for(run_id) {
             Some(RunApprovalPolicy::AllowAll) => true,
-            Some(RunApprovalPolicy::Review) => false,
+            Some(RunApprovalPolicy::Review | RunApprovalPolicy::Autonomous) => false,
             None => self.auto_allow(),
         }
     }
@@ -2822,11 +2906,26 @@ impl Runtime {
         // search across every bot in the database — so any agent could hand work
         // to any other, including one in a different office. A lead may dispatch
         // within its own roster; anyone else may only use their own list.
-        let caller = ravenbot_db::queries::BotQueries::get(self.db.pool(), parent_run.bot_id)
-            .await
-            .ok()
-            .flatten();
+        let caller =
+            match ravenbot_db::queries::BotQueries::get(self.db.pool(), parent_run.bot_id).await {
+                Ok(Some(bot)) => Some(bot),
+                _ => {
+                    return ravenbot_skills::SkillResult::failure(
+                        "Cannot verify the calling agent; delegation was refused.",
+                    );
+                }
+            };
         let office = self.office_of(parent_run.thread_id).await;
+        if office.is_some()
+            && caller
+                .as_ref()
+                .is_some_and(|bot| bot.config.sandbox_tier != ravenbot_core::SandboxTier::Host)
+            && target.config.sandbox_tier == ravenbot_core::SandboxTier::Host
+        {
+            return ravenbot_skills::SkillResult::failure(
+                "Delegation cannot move sandboxed office work to a host-tier agent.",
+            );
+        }
         let roster: Vec<Uuid> = match &office {
             Some(room) => {
                 ravenbot_db::queries::ChatRoomQueries::list_members(self.db.pool(), room.id)
@@ -2962,8 +3061,8 @@ impl Runtime {
         if inherited_auto_allow {
             self.allow_approvals_for_run(child_run.id, true);
         } else if let Some(policy) = self.approval_policy_for(parent_run.id) {
-            // A delegated child inherits Review, so an office lead cannot
-            // escape the ladder by handing work to another bot.
+            // A delegated child inherits the parent's Review/Autonomous policy,
+            // so a lead cannot escape the ladder by handing work to another bot.
             self.set_run_approval_policy(child_run.id, Some(policy));
         }
 
@@ -3653,12 +3752,17 @@ impl Runtime {
         tool_name: &str,
         arguments: &serde_json::Value,
         risk: ravenbot_skills::SkillRisk,
+        critical_reason: Option<&str>,
     ) -> Result<bool, RuntimeError> {
         use ravenbot_skills::SkillRisk;
-        let risk_str = match risk {
-            SkillRisk::ReadOnly => "read_only",
-            SkillRisk::Low => "low",
-            SkillRisk::High => "high",
+        let risk_str = if critical_reason.is_some() {
+            "critical"
+        } else {
+            match risk {
+                SkillRisk::ReadOnly => "read_only",
+                SkillRisk::Low => "low",
+                SkillRisk::High => "high",
+            }
         };
         let req = ravenbot_core::ApprovalRequest::pending(
             bot.id,
@@ -3679,7 +3783,13 @@ impl Runtime {
                 Some(run.id),
                 Some(run.thread_id),
                 &format!("approval_requested:{}", tool_name),
-                arguments.clone(),
+                match critical_reason {
+                    Some(reason) => serde_json::json!({
+                        "reason": reason,
+                        "arguments": arguments,
+                    }),
+                    None => arguments.clone(),
+                },
             )
             .await;
 
@@ -5210,6 +5320,14 @@ impl Runtime {
             });
         };
         let office = self.office_of(run.thread_id).await;
+        if office.is_some()
+            && bot.config.sandbox_tier != ravenbot_core::SandboxTier::Host
+            && target.config.sandbox_tier == ravenbot_core::SandboxTier::Host
+        {
+            return serde_json::json!({
+                "error": "Office tasks cannot move sandboxed work to a host-tier agent."
+            });
+        }
         if target.id != bot.id {
             let roster: Vec<Uuid> = match &office {
                 Some(office) => {
@@ -5252,13 +5370,30 @@ impl Runtime {
             .as_ref()
             .and_then(|office| office.project_folders.first().cloned())
             .unwrap_or_else(|| default_project_dir(&target.name).display().to_string());
-        if let Ok(resource) =
-            ravenbot_core::agent_task::normalize_resource(&format!("workspace:{workspace}"))
-        {
-            if !resources.contains(&resource) {
-                resources.push(resource);
-                resources.sort();
-            }
+        let workspace_path = std::path::PathBuf::from(&workspace);
+        if workspace.trim().starts_with('~') || !workspace_path.is_absolute() {
+            return serde_json::json!({
+                "error": "The office task workspace must be an absolute project-folder path."
+            });
+        }
+        if !safe_office_task_workspace_root(&workspace_path) {
+            return serde_json::json!({
+                "error": "The office task workspace must be a project folder, not /, the home directory, or RAVENBOT's data/agent state."
+            });
+        }
+        let workspace = std::fs::canonicalize(&workspace_path)
+            .unwrap_or(workspace_path)
+            .to_string_lossy()
+            .to_string();
+        let resource = match ravenbot_core::agent_task::normalize_resource(&format!(
+            "workspace:{workspace}"
+        )) {
+            Ok(resource) => resource,
+            Err(error) => return serde_json::json!({ "error": error }),
+        };
+        if !resources.contains(&resource) {
+            resources.push(resource);
+            resources.sort();
         }
 
         let mut depends_on = Vec::new();
@@ -5346,6 +5481,7 @@ impl Runtime {
         let approval_policy = self.approval_policy_for(run.id).map(|policy| match policy {
             RunApprovalPolicy::AllowAll => "allow_all",
             RunApprovalPolicy::Review => "review",
+            RunApprovalPolicy::Autonomous => "autonomous",
         });
         // Carry the caller's account/role onto the task run. Without this a
         // chat-only actor could start a task and the task run would look like a
@@ -6298,14 +6434,12 @@ impl Runtime {
     }
 
     /// Project folders this run may work in, in priority order:
-    /// per-bot override → thread folders → office project folders → channel
+    /// task snapshot → office/thread folders → per-bot override → channel
     /// working folder → an auto-created default folder.
     ///
-    /// The per-bot override comes first on purpose. `threads.project_folders`
-    /// is stamped by the office graph executor, so it is the office's folders
-    /// being pushed down to a child run rather than a choice anyone made; if
-    /// it outranked the override, a per-bot working folder would be silently
-    /// dead inside every office run.
+    /// `threads.project_folders` is stamped by the office graph executor. When
+    /// present it is the child run's boundary, so a delegated bot's global
+    /// working folder must not be unioned in and silently broaden that boundary.
     ///
     /// The result is never empty. A bot always has a folder it can write in,
     /// so file tools fail with "no such directory" rather than a
@@ -6330,15 +6464,11 @@ impl Runtime {
         .await
         .ok()
         .flatten();
-        if let Some(dir) = task_workspace
+        let has_task_workspace = task_workspace
             .as_deref()
             .map(str::trim)
-            .filter(|d| !d.is_empty())
-        {
-            dirs.push(dir.to_string());
-        } else if let Some(dir) = bot
-            .config
-            .working_folder
+            .is_some_and(|dir| !dir.is_empty());
+        if let Some(dir) = task_workspace
             .as_deref()
             .map(str::trim)
             .filter(|d| !d.is_empty())
@@ -6347,19 +6477,35 @@ impl Runtime {
         }
 
         // 2) Thread-level folders (the office graph stamps these onto each
-        //    node's child thread).
-        if let Ok(Some(json)) = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT project_folders FROM threads WHERE id = ?",
-        )
-        .bind(thread_id.to_string())
-        .fetch_optional(self.db.pool())
-        .await
-        .map(|row| row.flatten())
-        {
-            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&json) {
-                dirs.extend(parsed);
+        //    node's child thread). They are an explicit child-run boundary,
+        //    not an extra root to union with the target bot's global folder.
+        let mut thread_dirs: Vec<String> = Vec::new();
+        if !has_task_workspace {
+            if let Ok(Some(json)) = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT project_folders FROM threads WHERE id = ?",
+            )
+            .bind(thread_id.to_string())
+            .fetch_optional(self.db.pool())
+            .await
+            .map(|row| row.flatten())
+            {
+                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&json) {
+                    thread_dirs = parsed;
+                }
             }
         }
+        if !has_task_workspace && thread_dirs.is_empty() {
+            if let Some(dir) = bot
+                .config
+                .working_folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                dirs.push(dir.to_string());
+            }
+        }
+        dirs.extend(thread_dirs);
 
         // Both kinds of office thread, because the thread asking for a workspace
         // may be an office's own conversation or a delegated agent working
@@ -6369,12 +6515,16 @@ impl Runtime {
         // though it had not.
         let chatroom_id: Option<Uuid> = self.office_id_for_thread(thread_id).await;
 
-        // 3) Office project folders (the thread's chatroom).
-        if let Some(cid) = chatroom_id {
-            if let Ok(Some(room)) =
-                ravenbot_db::queries::ChatRoomQueries::get(self.db.pool(), cid).await
-            {
-                dirs.extend(room.project_folders);
+        // 3) Office project folders (the thread's chatroom). A durable task is
+        // confined to its single snapshotted/locked workspace instead of
+        // inheriting every office root.
+        if !has_task_workspace {
+            if let Some(cid) = chatroom_id {
+                if let Ok(Some(room)) =
+                    ravenbot_db::queries::ChatRoomQueries::get(self.db.pool(), cid).await
+                {
+                    dirs.extend(room.project_folders);
+                }
             }
         }
 
@@ -8306,7 +8456,21 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
 
             max_tool_rounds -= 1;
 
-            let calls: Vec<ravenbot_models::ToolCall> = response.tool_calls.clone();
+            // Normalize filesystem aliases before safety classification, not
+            // only inside execution. Otherwise `write_file` could bypass the
+            // protected-path check that blocks `file_write`.
+            let calls: Vec<ravenbot_models::ToolCall> = response
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let (name, arguments) = Self::normalize_tool_call(&call.name, &call.arguments);
+                    ravenbot_models::ToolCall {
+                        id: call.id.clone(),
+                        name,
+                        arguments,
+                    }
+                })
+                .collect();
             let assistant_content = response.content.clone().unwrap_or_default();
 
             if emulate_tools {
@@ -8569,6 +8733,13 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             // an approval card. The reason rides with the call into the
             // execution pass so the model gets a precise, non-retryable answer.
             let mut blocked: Vec<Option<String>> = Vec::with_capacity(calls.len());
+            // Per-call critical approval is carried into the skill context so an
+            // allowed destructive shell/task call bypasses the ordinary denylist
+            // exactly once. Forbidden actions never reach this list as approvable.
+            let mut critical_calls: Vec<Option<String>> = Vec::with_capacity(calls.len());
+            let mut task_previews: Vec<Option<ravenbot_skills::traits::TaskPreview>> =
+                Vec::with_capacity(calls.len());
+            let mut autonomous_calls: Vec<bool> = Vec::with_capacity(calls.len());
             for tool_call in &calls {
                 let safe_arguments = redacted_tool_arguments(&tool_call.name, &tool_call.arguments);
                 self.emit(StreamEvent::ToolStarted {
@@ -8600,18 +8771,76 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 if matches!(tool_call.name.as_str(), "ask_user" | "save_api_key") {
                     decisions.push(true);
                     blocked.push(None);
+                    critical_calls.push(None);
+                    task_previews.push(None);
+                    autonomous_calls.push(false);
                     continue;
                 }
 
-                // The hard safety policy runs before the approval ladder.
-                // Destructive commands are refused here in every mode,
-                // including Ask and Auto, so no one is ever asked to approve
-                // wiping the database or the workspace.
-                if let Some(reason) = ravenbot_skills::safety::dangerous_tool_call_reason(
-                    &tool_call.name,
-                    &tool_call.arguments,
-                    &skill_context.working_dirs,
-                ) {
+                let policy = self.approval_policy_for(run.id);
+                let autonomous = policy == Some(RunApprovalPolicy::Autonomous);
+                let task_preview = if autonomous && tool_call.name == "task_runner" {
+                    ravenbot_skills::builtin::task_runner::TaskRunnerSkill::preview(
+                        &skill_context,
+                        tool_call.arguments.clone(),
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
+
+                // Classify relative targets from the directory that will
+                // actually execute, not always from working_dirs[0].
+                let mut classification_roots = skill_context.working_dirs.clone();
+                let mut cwd_error = None;
+                if tool_call.name == "task_runner" {
+                    if let Some(preview) = &task_preview {
+                        classification_roots.retain(|root| root != &preview.cwd);
+                        classification_roots.insert(0, preview.cwd.clone());
+                    }
+                } else if tool_call.name == "shell_exec" {
+                    let resolved = match tool_call
+                        .arguments
+                        .get("cwd")
+                        .and_then(|value| value.as_str())
+                    {
+                        Some(raw) => skill_context
+                            .resolve_path(raw)
+                            .map_err(|error| error.to_string()),
+                        None => skill_context
+                            .primary_dir()
+                            .map(|path| path.to_path_buf())
+                            .ok_or_else(|| "No workspace cwd is available.".to_string()),
+                    };
+                    match resolved {
+                        Ok(cwd) => {
+                            classification_roots.retain(|root| root != &cwd);
+                            classification_roots.insert(0, cwd);
+                        }
+                        Err(error) => cwd_error = Some(error),
+                    }
+                }
+
+                // Root/machine destruction is never approvable in any mode.
+                // Project tasks are checked after resolution too, so a harmless
+                // looking task name cannot hide `rm -rf /` in package.json.
+                let forbidden_reason = cwd_error.or_else(|| {
+                    ravenbot_skills::safety::forbidden_tool_call_reason(
+                        &tool_call.name,
+                        &tool_call.arguments,
+                        &classification_roots,
+                    )
+                    .or_else(|| {
+                        task_preview.as_ref().and_then(|preview| {
+                            ravenbot_skills::safety::forbidden_task_preview_reason(
+                                preview,
+                                &classification_roots,
+                            )
+                        })
+                    })
+                });
+                if let Some(reason) = forbidden_reason {
                     let _ = self
                         .audit_logger
                         .log_tool_call(
@@ -8627,26 +8856,113 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         .await;
                     decisions.push(false);
                     blocked.push(Some(reason));
+                    critical_calls.push(None);
+                    task_previews.push(task_preview);
+                    autonomous_calls.push(autonomous);
                     continue;
                 }
-                blocked.push(None);
 
                 let tool_risk = self
                     .resolve_tool_risk(&tool_call.name, &tool_call.arguments, &tool_skills)
                     .await;
-                let effective_mode =
-                    approval_mode_for(self.approval_policy_for(run.id), bot.approval_mode.clone());
-                let needs_approval =
-                    tool_needs_approval(&effective_mode, tool_risk, &tool_call.name);
+                let mut critical_reason = if autonomous {
+                    ravenbot_skills::safety::critical_tool_call_reason(
+                        &tool_call.name,
+                        &tool_call.arguments,
+                        &classification_roots,
+                    )
+                    .or_else(|| {
+                        task_preview.as_ref().and_then(|preview| {
+                            ravenbot_skills::safety::critical_task_preview_reason(
+                                preview,
+                                &classification_roots,
+                            )
+                        })
+                    })
+                } else {
+                    // Interactive/routine policies keep the existing hard
+                    // destructive denylist before their normal approval ladder.
+                    ravenbot_skills::safety::dangerous_tool_call_reason(
+                        &tool_call.name,
+                        &tool_call.arguments,
+                        &classification_roots,
+                    )
+                };
+                if autonomous
+                    && critical_reason.is_none()
+                    && matches!(tool_risk, ravenbot_skills::SkillRisk::High)
+                    && !autonomous_high_risk_is_normal(&tool_call.name, &tool_call.arguments)
+                {
+                    critical_reason = Some(
+                        "this high-risk or connector tool is not on the autonomous office allowlist"
+                            .to_string(),
+                    );
+                }
+                if let Some(reason) = &critical_reason {
+                    if !autonomous {
+                        let _ = self
+                            .audit_logger
+                            .log_tool_call(
+                                bot.id,
+                                Some(run.id),
+                                Some(run.thread_id),
+                                &format!("tool_blocked:{}", tool_call.name),
+                                serde_json::json!({
+                                    "reason": reason,
+                                    "arguments": tool_call.arguments,
+                                }),
+                            )
+                            .await;
+                        decisions.push(false);
+                        blocked.push(Some(reason.clone()));
+                        critical_calls.push(None);
+                        task_previews.push(task_preview);
+                        autonomous_calls.push(autonomous);
+                        continue;
+                    }
+                }
+                blocked.push(None);
+                critical_calls.push(critical_reason);
+                task_previews.push(task_preview);
+                autonomous_calls.push(autonomous);
+
+                let effective_mode = approval_mode_for(policy, bot.approval_mode.clone());
+                let needs_approval = if autonomous {
+                    critical_calls.last().is_some_and(|reason| reason.is_some())
+                } else {
+                    tool_needs_approval(&effective_mode, tool_risk, &tool_call.name)
+                };
 
                 if needs_approval {
+                    let mut approval_arguments = tool_call.arguments.clone();
+                    if let Some(preview) = task_previews.last().and_then(|preview| preview.as_ref())
+                    {
+                        if let Some(map) = approval_arguments.as_object_mut() {
+                            map.insert(
+                                "resolved_command".to_string(),
+                                serde_json::json!(preview.command),
+                            );
+                            map.insert(
+                                "task_definition".to_string(),
+                                serde_json::json!(preview.definition),
+                            );
+                            map.insert(
+                                "task_fingerprint".to_string(),
+                                serde_json::json!(preview.fingerprint),
+                            );
+                            if let Some(reason) = &preview.ambiguous {
+                                map.insert("task_warning".to_string(), serde_json::json!(reason));
+                            }
+                        }
+                    }
                     match self
                         .request_approval(
                             run,
                             &bot,
                             &tool_call.name,
-                            &tool_call.arguments,
+                            &approval_arguments,
                             tool_risk,
+                            critical_calls.last().and_then(|reason| reason.as_deref()),
                         )
                         .await
                         .map_err(|error| {
@@ -8675,7 +8991,10 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                 .iter()
                 .zip(decisions.iter())
                 .zip(blocked.iter())
-                .map(|((tool_call, allowed), blocked_reason)| {
+                .zip(critical_calls.iter())
+                .zip(task_previews.iter())
+                .zip(autonomous_calls.iter())
+                .map(|(((((tool_call, allowed), blocked_reason), critical_reason), task_preview), autonomous)| {
                 let self_ref = self;
                 let bot_ref = &bot;
                 let skills_ref = &tool_skills;
@@ -8739,12 +9058,17 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         Some(key) => Some(self_ref.tool_write_lock(&key).lock_owned().await),
                         None => None,
                     };
+                    let call_context = ctx_ref
+                        .clone_for_delegation()
+                        .with_critical_approval(allowed && critical_reason.is_some())
+                        .with_task_preview(task_preview.clone())
+                        .with_autonomous(*autonomous);
                     let json = self_ref
                         .execute_tool_call(
                             bot_ref,
                             run_ref,
                             skills_ref,
-                            ctx_ref,
+                            &call_context,
                             &tool_call.name,
                             &tool_call.arguments,
                         )
@@ -11029,8 +11353,43 @@ mod source_tests {
         std::fs::create_dir_all(&root).unwrap();
         assert!(!safe_workspace_root(std::path::Path::new("/")));
         assert!(!safe_workspace_root(std::path::Path::new("/etc")));
+        assert!(!safe_workspace_root(std::path::Path::new("/etc/subdir")));
+        assert!(!safe_workspace_root(std::path::Path::new("relative/path")));
+        assert!(!safe_workspace_root(
+            &ravenbot_core::raven_root().join("keys")
+        ));
+        assert!(safe_workspace_root(
+            &ravenbot_core::raven_root().join("projects/test")
+        ));
+        assert!(safe_workspace_root(
+            &ravenbot_core::raven_root().join("agents/test")
+        ));
+        assert!(!safe_office_task_workspace_root(
+            &ravenbot_core::raven_root().join("agents/test")
+        ));
+        assert!(safe_office_task_workspace_root(
+            &ravenbot_core::raven_root().join("projects/test")
+        ));
         if let Ok(home) = std::env::var("HOME") {
             assert!(!safe_workspace_root(std::path::Path::new(&home)));
+            assert!(!safe_workspace_root(
+                &std::path::Path::new(&home).join(".ssh")
+            ));
+            assert!(!safe_office_task_workspace_root(
+                &std::path::Path::new(&home).join(".aws")
+            ));
+            assert!(!safe_workspace_root(
+                &std::path::Path::new(&home).join(".local/share/keyrings")
+            ));
+            assert!(!safe_workspace_root(
+                &std::path::Path::new(&home).join(".mozilla/firefox")
+            ));
+            assert!(!safe_workspace_root(
+                &std::path::Path::new(&home).join("Library/Keychains")
+            ));
+            assert!(!safe_workspace_root(
+                &std::path::Path::new(&home).join("AppData/Local")
+            ));
         }
         assert!(safe_workspace_root(&root));
         let _ = std::fs::remove_dir_all(&root);
@@ -15556,6 +15915,92 @@ mod parity_tests {
     }
 
     #[tokio::test]
+    async fn start_task_refuses_an_unsafe_workspace_snapshot() {
+        let db = temp_db().await;
+        let runtime = Runtime::new(db.clone());
+        let target = Bot::new("Target", "runs work");
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &target)
+            .await
+            .unwrap();
+        let mut owner = Bot::new("Owner", "starts work");
+        owner.delegate_to = vec![target.id];
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &owner)
+            .await
+            .unwrap();
+        let (thread, run) = seed_run(&db, &owner).await;
+        let mut room = ravenbot_core::ChatRoom::new("Unsafe Office", "", "custom");
+        room.project_folders = vec!["/".into()];
+        ravenbot_db::queries::ChatRoomQueries::create(db.pool(), &room)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO chatroom_threads (chatroom_id, thread_id) VALUES (?, ?)")
+            .bind(room.id.to_string())
+            .bind(thread.id.to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let result = runtime
+            .start_task(
+                &run,
+                &owner,
+                serde_json::json!({
+                    "target": target.id.to_string(),
+                    "instruction": "Do work"
+                }),
+            )
+            .await;
+        assert!(result["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("project folder"));
+    }
+
+    #[tokio::test]
+    async fn start_task_refuses_relative_or_home_workspace_snapshots() {
+        for unsafe_root in ["relative/path", "~"] {
+            let db = temp_db().await;
+            let runtime = Runtime::new(db.clone());
+            let target = Bot::new("Target", "runs work");
+            ravenbot_db::queries::BotQueries::insert(db.pool(), &target)
+                .await
+                .unwrap();
+            let mut owner = Bot::new("Owner", "starts work");
+            owner.delegate_to = vec![target.id];
+            ravenbot_db::queries::BotQueries::insert(db.pool(), &owner)
+                .await
+                .unwrap();
+            let (thread, run) = seed_run(&db, &owner).await;
+            let mut room = ravenbot_core::ChatRoom::new("Unsafe Office", "", "custom");
+            room.project_folders = vec![unsafe_root.into()];
+            ravenbot_db::queries::ChatRoomQueries::create(db.pool(), &room)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO chatroom_threads (chatroom_id, thread_id) VALUES (?, ?)")
+                .bind(room.id.to_string())
+                .bind(thread.id.to_string())
+                .execute(db.pool())
+                .await
+                .unwrap();
+
+            let result = runtime
+                .start_task(
+                    &run,
+                    &owner,
+                    serde_json::json!({
+                        "target": target.id.to_string(),
+                        "instruction": "Do work"
+                    }),
+                )
+                .await;
+            assert!(result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("absolute"));
+        }
+    }
+
+    #[tokio::test]
     async fn agent_admin_tools_follow_the_ipc_role_boundary() {
         let db = temp_db().await;
         let runtime = Arc::new(Runtime::new(db.clone()));
@@ -18412,6 +18857,38 @@ mod approval_ladder_tests {
     }
 
     #[test]
+    fn autonomous_office_allows_known_work_but_not_unknown_high_risk_tools() {
+        assert_eq!(
+            approval_mode_for(Some(RunApprovalPolicy::Autonomous), ApprovalMode::Ask),
+            ApprovalMode::Full
+        );
+        assert!(autonomous_high_risk_is_normal(
+            "file_write",
+            &serde_json::json!({"path": "src/main.rs"})
+        ));
+        assert!(autonomous_high_risk_is_normal(
+            "task_runner",
+            &serde_json::json!({"action": "run", "task": "test"})
+        ));
+        assert!(autonomous_high_risk_is_normal(
+            "docker",
+            &serde_json::json!({"action": "ps"})
+        ));
+        assert!(!autonomous_high_risk_is_normal(
+            "docker",
+            &serde_json::json!({"action": "run"})
+        ));
+        assert!(!autonomous_high_risk_is_normal(
+            "mcp_execute_command",
+            &serde_json::json!({"command": "anything"})
+        ));
+        assert!(!autonomous_high_risk_is_normal(
+            "computer_control",
+            &serde_json::json!({"action": "click"})
+        ));
+    }
+
+    #[test]
     fn an_explicit_allow_all_policy_still_bypasses_gates() {
         assert_eq!(
             approval_mode_for(Some(RunApprovalPolicy::AllowAll), ApprovalMode::Ask),
@@ -18634,11 +19111,11 @@ mod p2_quality_tests {
     fn mutating_tools_take_path_or_global_locks() {
         assert_eq!(
             tool_write_key("file_write", &serde_json::json!({"path": "/tmp/a"})),
-            Some("path:/tmp/a".to_string())
+            Some("global".to_string())
         );
         assert_eq!(
             tool_write_key("file_write", &serde_json::json!({"path": "/tmp/b"})),
-            Some("path:/tmp/b".to_string())
+            Some("global".to_string())
         );
         assert_eq!(
             tool_write_key("shell_exec", &serde_json::json!({"command": "ls"})),
@@ -18653,7 +19130,7 @@ mod p2_quality_tests {
                 "make_document",
                 &serde_json::json!({"output": "/tmp/x.docx"})
             ),
-            Some("path:/tmp/x.docx".to_string())
+            Some("global".to_string())
         );
     }
 

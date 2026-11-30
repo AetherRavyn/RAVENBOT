@@ -10,7 +10,7 @@
 use crate::traits::{Skill, SkillContext, SkillError, SkillResult};
 use async_trait::async_trait;
 use ravenbot_core::Permission;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct SshRemoteSkill;
 
@@ -52,11 +52,33 @@ fn validate_remote_path(path: &str) -> Result<String, String> {
         return Err("A remote path cannot be empty.".to_string());
     }
     if path.starts_with('-')
-        || path
-            .chars()
-            .any(|ch| ch.is_control() || ch == '\n' || ch == '\r')
+        || path.starts_with('~')
+        || path.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ';' | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                )
+        })
     {
-        return Err("The remote path contains control characters or starts with '-'.".to_string());
+        return Err(
+            "The remote path must be one literal path without whitespace, shell metacharacters, or globs."
+                .to_string(),
+        );
     }
     if path.len() > 4096 {
         return Err("The remote path is longer than 4096 characters.".to_string());
@@ -64,14 +86,28 @@ fn validate_remote_path(path: &str) -> Result<String, String> {
     Ok(path.to_string())
 }
 
-fn identity_path(raw: Option<&str>) -> Result<Option<PathBuf>, String> {
+fn identity_path(ctx: &SkillContext, raw: Option<&str>) -> Result<Option<PathBuf>, String> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
     if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err("The identity path contains whitespace or control characters.".to_string());
     }
-    let path = ravenbot_core::expand_home(raw);
+    let expanded = ravenbot_core::expand_home(raw);
+    let path = if ctx.confined {
+        match ctx.resolve_path(&expanded.to_string_lossy()) {
+            Ok(path) => path,
+            Err(_) if ctx.critical_approved => expanded,
+            Err(_) => {
+                return Err(
+                    "SSH identity files must be inside the office workspace unless this exact remote action is critically approved."
+                        .to_string(),
+                );
+            }
+        }
+    } else {
+        expanded
+    };
     if !path.is_file() {
         return Err(format!("SSH identity '{}' does not exist.", path.display()));
     }
@@ -91,12 +127,37 @@ fn local_copy_source(ctx: &SkillContext, raw: &str) -> Result<PathBuf, SkillErro
 
 fn local_copy_destination(ctx: &SkillContext, raw: &str) -> Result<PathBuf, SkillError> {
     let path = ctx.resolve_path(raw)?;
+    if let Some(reason) = crate::safety::protected_path_reason(&path, &ctx.working_dirs) {
+        return Err(SkillError::PermissionDenied(reason));
+    }
     if let Some(parent) = path.parent() {
         if !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|error| SkillError::Io(error.to_string()))?;
         }
     }
     Ok(path)
+}
+
+fn local_copy_target(
+    ctx: &SkillContext,
+    remote_source: &str,
+    raw_destination: &str,
+) -> Result<PathBuf, SkillError> {
+    let destination = local_copy_destination(ctx, raw_destination)?;
+    let target = if destination.is_dir() {
+        let name = Path::new(remote_source.trim_end_matches('/'))
+            .file_name()
+            .ok_or_else(|| {
+                SkillError::InvalidArguments("Remote source has no file name.".into())
+            })?;
+        destination.join(name)
+    } else {
+        destination
+    };
+    if let Some(reason) = crate::safety::protected_path_reason(&target, &ctx.working_dirs) {
+        return Err(SkillError::PermissionDenied(reason));
+    }
+    Ok(target)
 }
 
 async fn run(
@@ -229,17 +290,52 @@ impl Skill for SshRemoteSkill {
             .and_then(|v| v.as_u64())
             .unwrap_or(30)
             .clamp(1, 300);
-        let identity = identity_path(args.get("identity").and_then(|v| v.as_str()))
+        let authority = host.rsplit('@').next().unwrap_or(&host);
+        let url_host = if authority.starts_with('[') {
+            authority.to_string()
+        } else if authority.matches(':').count() > 1 {
+            format!("[{authority}]")
+        } else {
+            authority.split(':').next().unwrap_or(authority).to_string()
+        };
+        ctx.ensure_network_allowed(&format!("https://{url_host}/"))
+            .map_err(SkillError::InvalidArguments)?;
+        let identity = identity_path(ctx, args.get("identity").and_then(|v| v.as_str()))
             .map_err(SkillError::InvalidArguments)?;
 
-        let mut common = vec![
+        let null_config = if cfg!(target_os = "windows") {
+            "NUL"
+        } else {
+            "/dev/null"
+        };
+        // Keep trust state outside the agent-writable workspace. The agent
+        // cannot pin or replace host keys through file/shell tools; operators
+        // can edit this app-owned file before first use.
+        let known_hosts = ravenbot_core::raven_root().join("ssh/known_hosts");
+        if let Some(parent) = known_hosts.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| SkillError::Io(error.to_string()))?;
+        }
+        let isolation = vec![
+            "-F".to_string(),
+            null_config.to_string(),
             "-o".to_string(),
-            format!("ConnectTimeout={timeout}"),
+            "IdentitiesOnly=yes".to_string(),
+            "-o".to_string(),
+            "IdentityAgent=none".to_string(),
+            "-o".to_string(),
+            format!("IdentityFile={null_config}"),
+            "-o".to_string(),
+            format!("UserKnownHostsFile={}", known_hosts.display()),
             "-o".to_string(),
             "StrictHostKeyChecking=accept-new".to_string(),
+        ];
+        let mut common = isolation.clone();
+        common.extend([
+            "-o".to_string(),
+            format!("ConnectTimeout={timeout}"),
             "-p".to_string(),
             port.to_string(),
-        ];
+        ]);
         if let Some(identity) = &identity {
             common.push("-i".to_string());
             common.push(identity.to_string_lossy().to_string());
@@ -257,6 +353,11 @@ impl Skill for SshRemoteSkill {
                     return Err(SkillError::InvalidArguments(
                         "The remote command is empty or larger than 100KB.".into(),
                     ));
+                }
+                if let Some(reason) = crate::safety::forbidden_remote_command_reason(command) {
+                    return Ok(SkillResult::failure(format!(
+                        "Blocked by RAVENBOT's safety denylist: {reason}. The remote command was not executed."
+                    )));
                 }
                 let mut argv = common;
                 argv.push(host.clone());
@@ -278,14 +379,13 @@ impl Skill for SshRemoteSkill {
                         })?,
                 )
                 .map_err(SkillError::InvalidArguments)?;
-                let mut argv = vec![
+                let mut argv = isolation.clone();
+                argv.extend([
                     "-P".to_string(),
                     port.to_string(),
                     "-o".to_string(),
                     format!("ConnectTimeout={timeout}"),
-                    "-o".to_string(),
-                    "StrictHostKeyChecking=accept-new".to_string(),
-                ];
+                ]);
                 if let Some(identity) = &identity {
                     argv.push("-i".to_string());
                     argv.push(identity.to_string_lossy().to_string());
@@ -301,22 +401,22 @@ impl Skill for SshRemoteSkill {
                         .ok_or_else(|| SkillError::InvalidArguments("Missing 'source'".into()))?,
                 )
                 .map_err(SkillError::InvalidArguments)?;
-                let destination = local_copy_destination(
+                let destination = local_copy_target(
                     ctx,
+                    &source,
                     args.get("destination")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| {
                             SkillError::InvalidArguments("Missing 'destination'".into())
                         })?,
                 )?;
-                let mut argv = vec![
+                let mut argv = isolation.clone();
+                argv.extend([
                     "-P".to_string(),
                     port.to_string(),
                     "-o".to_string(),
                     format!("ConnectTimeout={timeout}"),
-                    "-o".to_string(),
-                    "StrictHostKeyChecking=accept-new".to_string(),
-                ];
+                ]);
                 if let Some(identity) = &identity {
                     argv.push("-i".to_string());
                     argv.push(identity.to_string_lossy().to_string());
@@ -397,6 +497,20 @@ mod tests {
         }
         assert!(validate_host("deploy@example.com").is_ok());
         assert!(validate_host("2001:db8::1").is_ok());
+        for path in [
+            "*.db",
+            "dir name",
+            "-x",
+            "x;y",
+            "~/.ssh/id_rsa",
+            "~other/.ssh/id_rsa",
+        ] {
+            assert!(
+                validate_remote_path(path).is_err(),
+                "{path} must be literal"
+            );
+        }
+        assert!(validate_remote_path("/srv/files/report.csv").is_ok());
     }
 
     #[test]
@@ -409,5 +523,10 @@ mod tests {
         assert!(local_copy_source(&ctx, "build/out.txt").is_ok());
         assert!(local_copy_source(&ctx, "../etc/passwd").is_err());
         assert!(local_copy_destination(&ctx, "../escape").is_err());
+        assert!(local_copy_destination(&ctx, "ravenbot.db").is_err());
+        assert!(local_copy_destination(&ctx, ".ravenbot/known_hosts").is_err());
+        assert!(local_copy_target(&ctx, "ravenbot.db", ".").is_err());
+        assert!(local_copy_target(&ctx, "/remote/accounts.sqlite", ".").is_err());
+        assert!(local_copy_target(&ctx, "safe.txt", ".").is_ok());
     }
 }

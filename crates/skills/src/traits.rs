@@ -54,6 +54,19 @@ impl SkillResult {
     }
 }
 
+/// A resolved project task, bound to the manifest/recipe snapshot that was
+/// classified before execution. The runner re-resolves and compares this value
+/// so a card can never authorize a different script after a concurrent edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPreview {
+    pub command: String,
+    pub cwd: std::path::PathBuf,
+    pub fingerprint: String,
+    pub definition: String,
+    pub ambiguous: Option<String>,
+    pub unverifiable: Option<String>,
+}
+
 /// Context for skill execution
 pub struct SkillContext {
     /// Bot ID executing the skill
@@ -91,6 +104,14 @@ pub struct SkillContext {
     /// not attach storage; such tools fail with a clear message instead of
     /// reaching for a global path. The production runtime attaches its pool.
     pub db: Option<sqlx::SqlitePool>,
+    /// This exact tool call received critical human approval. It permits one
+    /// scoped destructive shell/task operation; forbidden machine/root actions
+    /// remain blocked. Never inherit this flag into another call.
+    pub critical_approved: bool,
+    /// Resolved task command for this exact `task_runner` call, if any.
+    pub task_preview: Option<TaskPreview>,
+    /// Whether this exact call runs under the office Autonomous policy.
+    pub autonomous: bool,
 }
 
 impl SkillContext {
@@ -112,7 +133,28 @@ impl SkillContext {
             allow_private_network: false,
             openai_api_key: None,
             db: None,
+            critical_approved: false,
+            task_preview: None,
+            autonomous: false,
         }
+    }
+
+    /// Mark this exact call as running under the office Autonomous policy.
+    pub fn with_autonomous(mut self, autonomous: bool) -> Self {
+        self.autonomous = autonomous;
+        self
+    }
+
+    /// Attach the preflight snapshot for one task-runner call.
+    pub fn with_task_preview(mut self, preview: Option<TaskPreview>) -> Self {
+        self.task_preview = preview;
+        self
+    }
+
+    /// Mark this per-call context as carrying explicit critical approval.
+    pub fn with_critical_approval(mut self, approved: bool) -> Self {
+        self.critical_approved = approved;
+        self
     }
 
     /// Attach the saved OpenAI key for skills that call an OpenAI endpoint.
@@ -222,6 +264,9 @@ impl SkillContext {
             allow_private_network: false,
             openai_api_key: None,
             db: None,
+            critical_approved: false,
+            task_preview: None,
+            autonomous: false,
         }
     }
 
@@ -324,8 +369,9 @@ impl SkillContext {
 
     /// A copy of this context for a skill that delegates to another skill.
     ///
-    /// Carries the confinement, so the delegated call is bound by the same
-    /// workspace as the original instead of silently becoming unconfined.
+    /// Carries confinement and credentials, but deliberately drops the
+    /// per-call critical approval. An approval belongs to one exact tool call;
+    /// a delegated child must classify and request its own approval.
     pub fn clone_for_delegation(&self) -> SkillContext {
         SkillContext {
             bot_id: self.bot_id,
@@ -338,6 +384,9 @@ impl SkillContext {
             allow_private_network: self.allow_private_network,
             openai_api_key: self.openai_api_key.clone(),
             db: self.db.clone(),
+            critical_approved: false,
+            task_preview: None,
+            autonomous: false,
         }
     }
 
@@ -612,6 +661,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn per_call_autonomy_and_critical_approval_do_not_delegate() {
+        let ctx = SkillContext::with_default_tier(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4())
+            .with_autonomous(true)
+            .with_critical_approval(true);
+        let child = ctx.clone_for_delegation();
+        assert!(!child.autonomous);
+        assert!(!child.critical_approved);
+        assert!(child.task_preview.is_none());
     }
 
     #[test]

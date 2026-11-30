@@ -74,6 +74,60 @@ test("agent chat", async ({ page }) => {
   await expect(main).toHaveScreenshot("chat.png");
 });
 
+test("critical approval card", async ({ page }) => {
+  await installVisualMocks(page, {
+    list_pending_approvals_for_bot: [
+      {
+        id: "approval-critical",
+        bot_id: "bot-1",
+        thread_id: "thread-1",
+        run_id: "run-critical",
+        tool_name: "shell_exec",
+        tool_label: "run a command",
+        arguments: { command: "rm -rf src" },
+        risk: "critical",
+        status: "pending",
+        created_at: "2026-11-29T12:00:00Z",
+      },
+    ],
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /Raven/ }).first().click();
+  await page.getByRole("button", { name: "Authentication audit", exact: true }).click();
+  const card = page.locator('article[data-risk="critical"]');
+  await expect(card.getByText("Critical", { exact: true })).toBeVisible();
+  await settle(page);
+  await expect(card).toHaveScreenshot("critical-approval.png");
+});
+
+test("critical attention item", async ({ page }) => {
+  await installVisualMocks(page, {
+    list_attention_items: [
+      {
+        id: "approval-critical",
+        kind: "approval",
+        bot_id: "bot-1",
+        bot_name: "Raven",
+        thread_id: "thread-1",
+        office_id: "room-1",
+        office_name: "Ops",
+        title: "Delete production data",
+        detail: "shell_exec — psql -c 'DROP DATABASE app'",
+        risk: "critical",
+        state: "pending",
+        question_kind: null,
+        created_at: "2026-11-29T12:00:00Z",
+      },
+    ],
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Inbox/ }).click();
+  const main = page.locator("#workspace-main");
+  await expect(main.getByText("Delete production data", { exact: true })).toBeVisible();
+  await settle(page);
+  await expect(main).toHaveScreenshot("critical-attention.png");
+});
+
 test("office workspace", async ({ page }) => {
   await installVisualMocks(page);
   await page.goto("/");

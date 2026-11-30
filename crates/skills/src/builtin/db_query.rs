@@ -124,6 +124,9 @@ impl Skill for DbQuerySkill {
                 )
             })?;
         let path = ctx.resolve_path(requested)?;
+        if let Some(reason) = crate::safety::protected_path_reason(&path, &ctx.working_dirs) {
+            return Ok(SkillResult::failure(reason));
+        }
 
         if !path.is_file() {
             return Ok(SkillResult::failure(format!(

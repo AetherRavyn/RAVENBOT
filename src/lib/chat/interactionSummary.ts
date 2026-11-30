@@ -15,6 +15,12 @@ export function approvalSummary(args: unknown): string {
     if (typeof args !== "object") return clip(String(args));
     const record = args as Record<string, unknown>;
     if (typeof record.command === "string") return clip(record.command);
+    if (typeof record.resolved_command === "string") {
+      const definition = typeof record.task_definition === "string" ? record.task_definition.trim() : "";
+      return clip(
+        definition ? `${record.resolved_command}\n${definition}` : record.resolved_command,
+      );
+    }
     if (typeof record.path === "string" && typeof record.content === "string") {
       return clip(`${record.path} (+${record.content.length} chars)`);
     }

@@ -142,8 +142,9 @@ appears after a delay:
 
 ## Visual regression maintenance
 
-1. Run `bun run test:visual` before a release. The four snapshots cover the
-   palette, provider settings, agent chat and office workspace.
+1. Run `bun run test:visual` before a release. The eight snapshots cover the
+   palette, provider settings, agent chat, critical approval card, critical
+   Attention item, office workspace, New task composer and custom sidebar sections.
 2. If a deliberate UI change alters a snapshot, inspect the diff, then run
    `bun run test:visual:update` and review every changed PNG before committing.
 3. Do not update snapshots to make an unexplained layout shift disappear. The

@@ -608,7 +608,11 @@ fn resolve(ctx: &SkillContext, base: &Path, raw: &str) -> Result<PathBuf, SkillE
     } else {
         base.join(path)
     };
-    ctx.resolve_path(&candidate.to_string_lossy())
+    let resolved = ctx.resolve_path(&candidate.to_string_lossy())?;
+    if let Some(reason) = crate::safety::protected_path_reason(&resolved, &ctx.working_dirs) {
+        return Err(SkillError::PermissionDenied(reason));
+    }
+    Ok(resolved)
 }
 
 fn apply_hunks(lines: &[String], hunks: &[Hunk]) -> Result<Vec<String>, String> {

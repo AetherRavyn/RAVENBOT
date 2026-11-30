@@ -92,7 +92,18 @@ impl Skill for GitSkill {
                 if !staged.output["success"].as_bool().unwrap_or(false) {
                     return Ok(staged);
                 }
-                run(ctx, &["commit", "-m", message], path, action).await
+                let mut argv = vec!["commit".to_string(), "-m".to_string(), message.to_string()];
+                if ctx.autonomous {
+                    // Office autonomy must not execute repository-controlled
+                    // hooks outside the classifier. Interactive/routine runs
+                    // keep their existing hook and signing semantics.
+                    argv.splice(
+                        0..0,
+                        ["-c".to_string(), "core.hooksPath=/dev/null".to_string()],
+                    );
+                }
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                run(ctx, &refs, path, action).await
             }
             "create_branch" => {
                 let branch = args

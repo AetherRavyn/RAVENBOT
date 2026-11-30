@@ -33,6 +33,59 @@ describe("ApprovalCard", () => {
     );
   });
 
+  it("gives critical approvals a distinct danger treatment", () => {
+    const { container, getByText } = render(ApprovalCard, {
+      props: {
+        botName: "Scout",
+        toolName: "shell_exec",
+        toolLabel: "run a command",
+        args: { command: "rm -rf src" },
+        risk: "critical",
+        onDecide: vi.fn(),
+      },
+    });
+
+    expect(container.querySelector("article")?.getAttribute("data-risk")).toBe("critical");
+    expect(getByText("Critical")).toBeTruthy();
+    expect(container.querySelector(".chat-interaction__note")?.textContent).toContain(
+      "Critical action",
+    );
+    expect(container.querySelector(".chat-interaction__note")?.getAttribute("data-tone")).toBe(
+      "danger",
+    );
+    expect(container.querySelector(".chat-interaction__icon")?.getAttribute("data-tone")).toBe(
+      "danger",
+    );
+    expect(container.querySelector(".chat-interaction__chip")?.getAttribute("data-tone")).toBe(
+      "danger",
+    );
+  });
+
+  it("shows the resolved project command and recipe on a critical task card", () => {
+    const { container } = render(ApprovalCard, {
+      props: {
+        toolName: "task_runner",
+        toolLabel: "run a project task",
+        args: {
+          action: "run",
+          task: "clean",
+          resolved_command: "make 'clean'",
+          task_definition: "rm -rf src",
+          task_fingerprint: "abc123",
+        },
+        risk: "critical",
+        onDecide: vi.fn(),
+      },
+    });
+
+    expect(container.querySelector(".chat-interaction__summary")?.textContent).toContain(
+      "make 'clean'",
+    );
+    expect(container.querySelector(".chat-interaction__summary")?.textContent).toContain(
+      "rm -rf src",
+    );
+  });
+
   it("reports allow and deny as separate decisions", async () => {
     const onDecide = vi.fn();
     const { getByText } = render(ApprovalCard, {

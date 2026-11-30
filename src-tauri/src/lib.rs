@@ -14890,8 +14890,8 @@ async fn create_bot_for_office(
     bot.config.model_id = default_model;
     bot.rank = Some(rank.clone());
     bot.specialty = Some(specialty.clone());
-    // Created directly into an office: Review by default. Office runs still
-    // enforce Review at the run level even if the user later selects Full.
+    // Created directly into an office: the graph executor applies its
+    // per-run Autonomous policy even if the stored bot mode is Full.
     bot.approval_mode = ravenbot_core::ApprovalMode::Full;
     ravenbot_db::queries::BotQueries::insert(state.db.pool(), &bot)
         .await

@@ -4,18 +4,11 @@ use crate::traits::{Skill, SkillContext, SkillError, SkillResult};
 use async_trait::async_trait;
 use ravenbot_core::Permission;
 
-pub struct ApiTesterSkill {
-    client: reqwest::Client,
-}
+pub struct ApiTesterSkill;
 
 impl ApiTesterSkill {
     pub fn new() -> Self {
-        Self {
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
-        }
+        Self
     }
 }
 
@@ -96,7 +89,7 @@ impl Skill for ApiTesterSkill {
             "request" => self.single_request(ctx, args).await,
             "collection" => self.run_collection(ctx, args).await,
             "graphql" => self.graphql_request(ctx, args).await,
-            "health_check" => self.health_check(args).await,
+            "health_check" => self.health_check(ctx, args).await,
             "websocket_test" => Ok(SkillResult::failure(
                 "WebSocket testing not yet implemented".to_string(),
             )),
@@ -310,11 +303,21 @@ impl ApiTesterSkill {
         })))
     }
 
-    async fn health_check(&self, args: serde_json::Value) -> Result<SkillResult, SkillError> {
-        let url = args
+    async fn health_check(
+        &self,
+        ctx: &SkillContext,
+        args: serde_json::Value,
+    ) -> Result<SkillResult, SkillError> {
+        let raw_url = args
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| SkillError::InvalidArguments("Missing 'url'".into()))?;
+        let url = ctx
+            .ensure_network_allowed(raw_url)
+            .map_err(SkillError::InvalidArguments)?;
+        let (client, url) = crate::http::pinned_client(url.as_str())
+            .await
+            .map_err(SkillError::Network)?;
         let iterations = args
             .get("iterations")
             .and_then(|v| v.as_u64())
@@ -324,7 +327,7 @@ impl ApiTesterSkill {
         let mut results = Vec::new();
         for _ in 0..iterations {
             let start = std::time::Instant::now();
-            match self.client.get(url).send().await {
+            match client.get(url.clone()).send().await {
                 Ok(resp) => {
                     results.push(serde_json::json!({
                         "status": resp.status().as_u16(),
@@ -348,7 +351,7 @@ impl ApiTesterSkill {
             .filter(|r| r["healthy"].as_bool().unwrap_or(false))
             .count();
         Ok(SkillResult::success(serde_json::json!({
-            "url": url,
+            "url": url.as_str(),
             "iterations": iterations,
             "healthy_count": healthy_count,
             "unhealthy_count": iterations as usize - healthy_count,

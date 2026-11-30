@@ -36,7 +36,8 @@
   }: Props = $props();
 
   const summary = $derived(approvalSummary(args));
-  const high = $derived(risk === "high");
+  const critical = $derived(risk === "critical");
+  const high = $derived(risk === "high" || critical);
   const action = $derived(toolLabel.trim() || toolName);
   const title = $derived(
     botName
@@ -52,7 +53,7 @@
   aria-label={title}
 >
   <header class="chat-interaction__header">
-    <span class="chat-interaction__icon" data-tone={high ? "warning" : "brand"} aria-hidden="true">
+    <span class="chat-interaction__icon" data-tone={critical ? "danger" : high ? "warning" : "brand"} aria-hidden="true">
       <ShieldAlert class="size-4" strokeWidth={1.8} />
     </span>
     <div class="chat-interaction__heading">
@@ -65,8 +66,8 @@
         {/if}
       </h3>
     </div>
-    <span class="chat-interaction__chip" data-tone={high ? "warning" : "neutral"}>
-      {high ? t("thread.highStakesChip") : t("thread.review")}
+    <span class="chat-interaction__chip" data-tone={critical ? "danger" : high ? "warning" : "neutral"}>
+      {critical ? t("thread.criticalStakesChip") : high ? t("thread.highStakesChip") : t("thread.review")}
     </span>
   </header>
 
@@ -74,7 +75,9 @@
     <pre class="chat-interaction__summary">{summary}</pre>
   {/if}
 
-  {#if high}
+  {#if critical}
+    <p class="chat-interaction__note" data-tone="danger">{t("thread.criticalStakes")}</p>
+  {:else if high}
     <p class="chat-interaction__note">{t("thread.highStakes")}</p>
   {/if}
 
