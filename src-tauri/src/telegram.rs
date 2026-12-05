@@ -182,6 +182,9 @@ async fn pair_chat(
     chat_id: &str,
     title: &str,
 ) -> Result<Option<String>, String> {
+    if !crate::chat_throttle::allow_pairing_attempt("telegram", chat_id) {
+        return Ok(None);
+    }
     let Some(bot_id) = TelegramQueries::consume_pairing(db.pool(), &hash_code(code))
         .await
         .map_err(|error| error.to_string())?
@@ -402,13 +405,26 @@ async fn handle_callback(
         return Ok(());
     };
     let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
+    // Telegram callback queries carry the tapping user in `from`.
+    let actor_id = callback
+        .pointer("/from/id")
+        .and_then(|value| value.as_i64())
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| chat_id.clone());
+    let actor_name = callback
+        .pointer("/from/username")
+        .or_else(|| callback.pointer("/from/first_name"))
+        .and_then(|value| value.as_str());
+    let actor = crate::chat_commands::ChatActor::new("telegram", &actor_id, actor_name);
     let result = if let Some((action, id, index)) = crate::chat_commands::parse_card_action(data) {
         match action.as_str() {
             "approve" => {
-                crate::chat_commands::decide_approval(db, runtime, thread_id, id, true).await
+                crate::chat_commands::decide_approval(db, runtime, thread_id, id, true, &actor)
+                    .await
             }
             "deny" => {
-                crate::chat_commands::decide_approval(db, runtime, thread_id, id, false).await
+                crate::chat_commands::decide_approval(db, runtime, thread_id, id, false, &actor)
+                    .await
             }
             "ans" => {
                 let index = index.unwrap_or(usize::MAX);
@@ -829,11 +845,14 @@ async fn handle_message(
                 return Ok(());
             };
             let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
-            let reply = match crate::chat_commands::handle(db, runtime, thread_id, &text).await {
-                Some(Ok(message)) => message,
-                Some(Err(error)) => error,
-                None => "Unknown command.".to_string(),
-            };
+            let actor =
+                crate::chat_commands::ChatActor::new("telegram", &actor_id, Some(&actor_name));
+            let reply =
+                match crate::chat_commands::handle(db, runtime, thread_id, &text, &actor).await {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => error,
+                    None => "Unknown command.".to_string(),
+                };
             send_text(client, base, token, &chat_id, &reply).await?;
             Ok(())
         }

@@ -379,6 +379,9 @@ async fn pair_number(
     wa_id: &str,
     display_name: Option<&str>,
 ) -> Result<Option<String>, String> {
+    if !crate::chat_throttle::allow_pairing_attempt("whatsapp", wa_id) {
+        return Ok(None);
+    }
     let Some(bot_id) = WhatsAppQueries::consume_pairing(db.pool(), &hash_code(code))
         .await
         .map_err(|error| error.to_string())?
@@ -872,11 +875,16 @@ async fn handle_message(
                 return Ok(());
             };
             let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
-            let reply = match crate::chat_commands::handle(db, runtime, thread_id, text).await {
-                Some(Ok(message)) => message,
-                Some(Err(error)) => error,
-                None => "Unknown command.".to_string(),
-            };
+            // Interactive button approvals arrive here as `approve <id>` /
+            // `deny <id>` text (see process_update_with_base), attributed to
+            // the sending number and its contact display name when present.
+            let actor = crate::chat_commands::ChatActor::new("whatsapp", wa_id, display_name);
+            let reply =
+                match crate::chat_commands::handle(db, runtime, thread_id, text, &actor).await {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => error,
+                    None => "Unknown command.".to_string(),
+                };
             send_text(client, config, wa_id, &reply).await?;
             Ok(())
         }

@@ -204,6 +204,9 @@ async fn pair_channel(
     guild_id: Option<&str>,
     title: &str,
 ) -> Result<Option<String>, String> {
+    if !crate::chat_throttle::allow_pairing_attempt("discord", channel_id) {
+        return Ok(None);
+    }
     let Some(bot_id) = DiscordQueries::consume_pairing(db.pool(), &hash_code(code))
         .await
         .map_err(|error| error.to_string())?
@@ -551,14 +554,31 @@ async fn handle_interaction(
         return Ok(());
     };
     let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
+    // Guild interactions carry `member.user`; DM interactions carry `user`.
+    let user = data
+        .pointer("/member/user")
+        .or_else(|| data.get("user"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let actor = crate::chat_commands::ChatActor::new(
+        "discord",
+        user.get("id")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
+        user.get("global_name")
+            .or_else(|| user.get("username"))
+            .and_then(|value| value.as_str()),
+    );
     let result =
         if let Some((action, id, index)) = crate::chat_commands::parse_card_action(custom_id) {
             match action.as_str() {
                 "approve" => {
-                    crate::chat_commands::decide_approval(db, runtime, thread_id, id, true).await
+                    crate::chat_commands::decide_approval(db, runtime, thread_id, id, true, &actor)
+                        .await
                 }
                 "deny" => {
-                    crate::chat_commands::decide_approval(db, runtime, thread_id, id, false).await
+                    crate::chat_commands::decide_approval(db, runtime, thread_id, id, false, &actor)
+                        .await
                 }
                 "ans" => {
                     let index = index.unwrap_or(usize::MAX);
@@ -898,11 +918,14 @@ async fn handle_message(
                 return Ok(());
             };
             let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
-            let reply = match crate::chat_commands::handle(db, runtime, thread_id, &text).await {
-                Some(Ok(message)) => message,
-                Some(Err(error)) => error,
-                None => "Unknown command.".to_string(),
-            };
+            let actor =
+                crate::chat_commands::ChatActor::new("discord", &actor_id, Some(&actor_name));
+            let reply =
+                match crate::chat_commands::handle(db, runtime, thread_id, &text, &actor).await {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => error,
+                    None => "Unknown command.".to_string(),
+                };
             send_text(client, base, token, channel_id, &reply).await?;
             Ok(())
         }

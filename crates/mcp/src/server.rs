@@ -105,11 +105,35 @@ async fn handle(
             "tools": registry.list().iter().map(|skill| serde_json::json!({
                 "name": skill.id(),
                 "description": skill.description(),
-                "inputSchema": skill.input_schema()
+                "inputSchema": skill.input_schema(),
+                // Advertise the same risk the dangerous-tool gate below
+                // enforces, in the MCP annotation vocabulary downstream
+                // clients use for their own gating (DEF-02). Derived from
+                // `skill.risk()` only — never from the tool name.
+                "annotations": tool_annotations(skill.risk())
             })).chain(crate::team::tool_definitions()).collect::<Vec<_>>()
         })),
         "tools/call" => Some(call_tool(db, registry, req).await),
         _ => None,
+    }
+}
+
+/// MCP annotations for a built-in skill, derived solely from its
+/// [`SkillRisk`] — the same value the `tools/call` dangerous-tool gate
+/// checks. `ReadOnly` is the only tier advertised as read-only; `High`
+/// tools are advertised as destructive so a downstream client applying
+/// DEF-02-style fail-closed gating treats them as High too.
+fn tool_annotations(risk: SkillRisk) -> serde_json::Value {
+    match risk {
+        SkillRisk::ReadOnly => {
+            serde_json::json!({ "readOnlyHint": true, "destructiveHint": false })
+        }
+        SkillRisk::Low => {
+            serde_json::json!({ "readOnlyHint": false, "destructiveHint": false })
+        }
+        SkillRisk::High => {
+            serde_json::json!({ "readOnlyHint": false, "destructiveHint": true })
+        }
     }
 }
 
@@ -165,7 +189,11 @@ async fn call_tool(
 
     // `mcp-serve` is a stdio server for other agents, with no approval card and
     // no operator watching. A `High` risk tool (shell, docker, ssh, file write,
-    // http egress, computer control) is opt-in, not the default.
+    // http egress, computer control) is opt-in, not the default. This gate
+    // reads the shared `skill.risk()` resolver only — for MCP-client tools
+    // that is `McpTool::risk` (annotations-or-High, DEF-02); there is no
+    // name-based classification here to evade. (`db_query` below is an
+    // additional, stricter name exception because raw SQL can write.)
     if !allow_dangerous && matches!(skill.risk(), SkillRisk::High) {
         return danger_refused(name);
     }
@@ -209,6 +237,25 @@ async fn call_tool(
 #[cfg(test)]
 mod db_path_tests {
     use super::*;
+
+    #[test]
+    fn advertised_annotations_follow_the_gate_risk() {
+        assert_eq!(
+            tool_annotations(SkillRisk::ReadOnly),
+            serde_json::json!({ "readOnlyHint": true, "destructiveHint": false })
+        );
+        assert_eq!(
+            tool_annotations(SkillRisk::Low),
+            serde_json::json!({ "readOnlyHint": false, "destructiveHint": false })
+        );
+        // High must never be advertised as read-only (DEF-02): a
+        // downstream fail-closed client will gate it exactly as the
+        // `tools/call` dangerous-tool gate below does.
+        assert_eq!(
+            tool_annotations(SkillRisk::High),
+            serde_json::json!({ "readOnlyHint": false, "destructiveHint": true })
+        );
+    }
 
     /// The CLI/MCP server must point at the same file the desktop app uses.
     ///

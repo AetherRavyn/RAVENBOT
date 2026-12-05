@@ -3438,6 +3438,14 @@ impl Runtime {
     /// Order: assembled per-run skills -> global registry -> MCP tools are
     /// High (third-party code, fail-closed) -> runtime-native memory/delegate
     /// -> unknown names are High (fail-closed).
+    ///
+    /// DEF-02 (MCP risk): an MCP tool assembled into `tool_skills` resolves
+    /// via `McpSkill::risk()` -> `ravenbot_mcp::mcp_tool_risk`, which is
+    /// annotations-only (`readOnlyHint: true` and not destructive ->
+    /// ReadOnly, everything else -> High) and never consults the tool
+    /// name. An MCP tool reached dynamically (not in `tool_skills`) has no
+    /// assembled skill here and falls through to High below — fail-closed,
+    /// even if its server annotated it read-only.
     async fn resolve_tool_risk(
         &self,
         tool_name: &str,

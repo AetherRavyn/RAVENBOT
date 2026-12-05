@@ -5766,6 +5766,14 @@ impl SpendRequestQueries {
     }
 }
 
+/// Failed pairing guesses allowed against a live chat pairing code before
+/// the code is burned (DEF-05). A wrong guess cannot be attributed to the
+/// real code — the attacker only knows the wrong plaintext — so the consume
+/// queries below count each miss against the currently live row for that
+/// provider and burn it at this cap. Typos by the owner still work within
+/// the cap; beyond it they must generate a fresh code.
+pub const MAX_CHAT_PAIRING_FAILURES: i64 = 5;
+
 /// A Telegram chat paired with a RAVENBOT conversation.
 #[derive(Debug, Clone, Serialize)]
 pub struct TelegramLink {
@@ -5826,25 +5834,45 @@ impl TelegramQueries {
             "SELECT bot_id FROM telegram_pairings
              WHERE code_hash = ? AND used_at IS NULL
                AND datetime(expires_at) > datetime('now')
+               AND failed_attempts < ?
              LIMIT 1",
         )
         .bind(code_hash)
+        .bind(MAX_CHAT_PAIRING_FAILURES)
         .fetch_optional(pool)
         .await?;
-        let Some((bot_id,)) = row else {
-            return Ok(None);
-        };
-        let result = sqlx::query(
-            "UPDATE telegram_pairings SET used_at = datetime('now')
-             WHERE code_hash = ? AND used_at IS NULL",
+        if let Some((bot_id,)) = row {
+            let result = sqlx::query(
+                "UPDATE telegram_pairings SET used_at = datetime('now')
+                 WHERE code_hash = ? AND used_at IS NULL AND failed_attempts < ?",
+            )
+            .bind(code_hash)
+            .bind(MAX_CHAT_PAIRING_FAILURES)
+            .execute(pool)
+            .await?;
+            if result.rows_affected() == 1 {
+                return Ok(Uuid::parse_str(&bot_id).ok());
+            }
+            // Lost a race with another consume/burn: fall through to the
+            // failure accounting below, which is a no-op if no code is live.
+        }
+        // Miss: count this guess against the live code (if any) for this
+        // provider and burn it once the failure cap is reached.
+        sqlx::query(
+            "UPDATE telegram_pairings SET failed_attempts = failed_attempts + 1
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')",
         )
-        .bind(code_hash)
         .execute(pool)
         .await?;
-        if result.rows_affected() != 1 {
-            return Ok(None);
-        }
-        Ok(Uuid::parse_str(&bot_id).ok())
+        sqlx::query(
+            "UPDATE telegram_pairings SET used_at = datetime('now')
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')
+               AND failed_attempts >= ?",
+        )
+        .bind(MAX_CHAT_PAIRING_FAILURES)
+        .execute(pool)
+        .await?;
+        Ok(None)
     }
 
     pub async fn upsert_link(
@@ -5988,25 +6016,45 @@ impl SlackQueries {
             "SELECT bot_id FROM slack_pairings
              WHERE code_hash = ? AND used_at IS NULL
                AND datetime(expires_at) > datetime('now')
+               AND failed_attempts < ?
              LIMIT 1",
         )
         .bind(code_hash)
+        .bind(MAX_CHAT_PAIRING_FAILURES)
         .fetch_optional(pool)
         .await?;
-        let Some((bot_id,)) = row else {
-            return Ok(None);
-        };
-        let result = sqlx::query(
-            "UPDATE slack_pairings SET used_at = datetime('now')
-             WHERE code_hash = ? AND used_at IS NULL",
+        if let Some((bot_id,)) = row {
+            let result = sqlx::query(
+                "UPDATE slack_pairings SET used_at = datetime('now')
+                 WHERE code_hash = ? AND used_at IS NULL AND failed_attempts < ?",
+            )
+            .bind(code_hash)
+            .bind(MAX_CHAT_PAIRING_FAILURES)
+            .execute(pool)
+            .await?;
+            if result.rows_affected() == 1 {
+                return Ok(Uuid::parse_str(&bot_id).ok());
+            }
+            // Lost a race with another consume/burn: fall through to the
+            // failure accounting below, which is a no-op if no code is live.
+        }
+        // Miss: count this guess against the live code (if any) for this
+        // provider and burn it once the failure cap is reached.
+        sqlx::query(
+            "UPDATE slack_pairings SET failed_attempts = failed_attempts + 1
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')",
         )
-        .bind(code_hash)
         .execute(pool)
         .await?;
-        if result.rows_affected() != 1 {
-            return Ok(None);
-        }
-        Ok(Uuid::parse_str(&bot_id).ok())
+        sqlx::query(
+            "UPDATE slack_pairings SET used_at = datetime('now')
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')
+               AND failed_attempts >= ?",
+        )
+        .bind(MAX_CHAT_PAIRING_FAILURES)
+        .execute(pool)
+        .await?;
+        Ok(None)
     }
 
     pub async fn upsert_link(
@@ -6174,25 +6222,45 @@ impl DiscordQueries {
             "SELECT bot_id FROM discord_pairings
              WHERE code_hash = ? AND used_at IS NULL
                AND datetime(expires_at) > datetime('now')
+               AND failed_attempts < ?
              LIMIT 1",
         )
         .bind(code_hash)
+        .bind(MAX_CHAT_PAIRING_FAILURES)
         .fetch_optional(pool)
         .await?;
-        let Some((bot_id,)) = row else {
-            return Ok(None);
-        };
-        let result = sqlx::query(
-            "UPDATE discord_pairings SET used_at = datetime('now')
-             WHERE code_hash = ? AND used_at IS NULL",
+        if let Some((bot_id,)) = row {
+            let result = sqlx::query(
+                "UPDATE discord_pairings SET used_at = datetime('now')
+                 WHERE code_hash = ? AND used_at IS NULL AND failed_attempts < ?",
+            )
+            .bind(code_hash)
+            .bind(MAX_CHAT_PAIRING_FAILURES)
+            .execute(pool)
+            .await?;
+            if result.rows_affected() == 1 {
+                return Ok(Uuid::parse_str(&bot_id).ok());
+            }
+            // Lost a race with another consume/burn: fall through to the
+            // failure accounting below, which is a no-op if no code is live.
+        }
+        // Miss: count this guess against the live code (if any) for this
+        // provider and burn it once the failure cap is reached.
+        sqlx::query(
+            "UPDATE discord_pairings SET failed_attempts = failed_attempts + 1
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')",
         )
-        .bind(code_hash)
         .execute(pool)
         .await?;
-        if result.rows_affected() != 1 {
-            return Ok(None);
-        }
-        Ok(Uuid::parse_str(&bot_id).ok())
+        sqlx::query(
+            "UPDATE discord_pairings SET used_at = datetime('now')
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')
+               AND failed_attempts >= ?",
+        )
+        .bind(MAX_CHAT_PAIRING_FAILURES)
+        .execute(pool)
+        .await?;
+        Ok(None)
     }
 
     pub async fn upsert_link(
@@ -6365,25 +6433,45 @@ impl WhatsAppQueries {
             "SELECT bot_id FROM whatsapp_pairings
              WHERE code_hash = ? AND used_at IS NULL
                AND datetime(expires_at) > datetime('now')
+               AND failed_attempts < ?
              LIMIT 1",
         )
         .bind(code_hash)
+        .bind(MAX_CHAT_PAIRING_FAILURES)
         .fetch_optional(pool)
         .await?;
-        let Some((bot_id,)) = row else {
-            return Ok(None);
-        };
-        let result = sqlx::query(
-            "UPDATE whatsapp_pairings SET used_at = datetime('now')
-             WHERE code_hash = ? AND used_at IS NULL",
+        if let Some((bot_id,)) = row {
+            let result = sqlx::query(
+                "UPDATE whatsapp_pairings SET used_at = datetime('now')
+                 WHERE code_hash = ? AND used_at IS NULL AND failed_attempts < ?",
+            )
+            .bind(code_hash)
+            .bind(MAX_CHAT_PAIRING_FAILURES)
+            .execute(pool)
+            .await?;
+            if result.rows_affected() == 1 {
+                return Ok(Uuid::parse_str(&bot_id).ok());
+            }
+            // Lost a race with another consume/burn: fall through to the
+            // failure accounting below, which is a no-op if no code is live.
+        }
+        // Miss: count this guess against the live code (if any) for this
+        // provider and burn it once the failure cap is reached.
+        sqlx::query(
+            "UPDATE whatsapp_pairings SET failed_attempts = failed_attempts + 1
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')",
         )
-        .bind(code_hash)
         .execute(pool)
         .await?;
-        if result.rows_affected() != 1 {
-            return Ok(None);
-        }
-        Ok(Uuid::parse_str(&bot_id).ok())
+        sqlx::query(
+            "UPDATE whatsapp_pairings SET used_at = datetime('now')
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')
+               AND failed_attempts >= ?",
+        )
+        .bind(MAX_CHAT_PAIRING_FAILURES)
+        .execute(pool)
+        .await?;
+        Ok(None)
     }
 
     pub async fn upsert_link(
@@ -6556,25 +6644,45 @@ impl TeamsQueries {
             "SELECT bot_id FROM teams_pairings
              WHERE code_hash = ? AND used_at IS NULL
                AND datetime(expires_at) > datetime('now')
+               AND failed_attempts < ?
              LIMIT 1",
         )
         .bind(code_hash)
+        .bind(MAX_CHAT_PAIRING_FAILURES)
         .fetch_optional(pool)
         .await?;
-        let Some((bot_id,)) = row else {
-            return Ok(None);
-        };
-        let result = sqlx::query(
-            "UPDATE teams_pairings SET used_at = datetime('now')
-             WHERE code_hash = ? AND used_at IS NULL",
+        if let Some((bot_id,)) = row {
+            let result = sqlx::query(
+                "UPDATE teams_pairings SET used_at = datetime('now')
+                 WHERE code_hash = ? AND used_at IS NULL AND failed_attempts < ?",
+            )
+            .bind(code_hash)
+            .bind(MAX_CHAT_PAIRING_FAILURES)
+            .execute(pool)
+            .await?;
+            if result.rows_affected() == 1 {
+                return Ok(Uuid::parse_str(&bot_id).ok());
+            }
+            // Lost a race with another consume/burn: fall through to the
+            // failure accounting below, which is a no-op if no code is live.
+        }
+        // Miss: count this guess against the live code (if any) for this
+        // provider and burn it once the failure cap is reached.
+        sqlx::query(
+            "UPDATE teams_pairings SET failed_attempts = failed_attempts + 1
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')",
         )
-        .bind(code_hash)
         .execute(pool)
         .await?;
-        if result.rows_affected() != 1 {
-            return Ok(None);
-        }
-        Ok(Uuid::parse_str(&bot_id).ok())
+        sqlx::query(
+            "UPDATE teams_pairings SET used_at = datetime('now')
+             WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')
+               AND failed_attempts >= ?",
+        )
+        .bind(MAX_CHAT_PAIRING_FAILURES)
+        .execute(pool)
+        .await?;
+        Ok(None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7493,6 +7601,7 @@ impl ApprovalQueries {
         note: Option<String>,
         created_at: String,
         decided_at: Option<String>,
+        decided_by: Option<String>,
     ) -> ravenbot_core::ApprovalRequest {
         let parse_dt = |s: &str| {
             chrono::DateTime::parse_from_rfc3339(s)
@@ -7515,6 +7624,7 @@ impl ApprovalQueries {
                 _ => ravenbot_core::ApprovalStatus::Pending,
             },
             note,
+            decided_by,
             created_at: parse_dt(&created_at),
             decided_at: decided_at.as_deref().map(parse_dt),
         }
@@ -7532,8 +7642,8 @@ impl ApprovalQueries {
             ravenbot_core::ApprovalStatus::Expired => "expired",
         };
         sqlx::query(
-            "INSERT INTO approvals (id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO approvals (id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at, decided_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.id.to_string())
         .bind(req.bot_id.to_string())
@@ -7547,6 +7657,7 @@ impl ApprovalQueries {
         .bind(&req.note)
         .bind(req.created_at.to_rfc3339())
         .bind(req.decided_at.map(|dt| dt.to_rfc3339()))
+        .bind(&req.decided_by)
         .execute(pool)
         .await?;
         Ok(())
@@ -7570,16 +7681,19 @@ impl ApprovalQueries {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
         );
         let row: Option<Row> = sqlx::query_as(
-            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at
+            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at, decided_by
              FROM approvals WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(pool)
         .await?;
         Ok(row.map(|r| {
-            Self::row_to_domain(r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11)
+            Self::row_to_domain(
+                r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12,
+            )
         }))
     }
 
@@ -7601,9 +7715,10 @@ impl ApprovalQueries {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at
+            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at, decided_by
              FROM approvals WHERE thread_id = ? AND status = 'pending' ORDER BY created_at ASC",
         )
         .bind(thread_id.to_string())
@@ -7612,7 +7727,9 @@ impl ApprovalQueries {
         Ok(rows
             .into_iter()
             .map(|r| {
-                Self::row_to_domain(r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11)
+                Self::row_to_domain(
+                    r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12,
+                )
             })
             .collect())
     }
@@ -7641,9 +7758,10 @@ impl ApprovalQueries {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at
+            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at, decided_by
              FROM approvals
              WHERE status = 'pending'
                AND EXISTS (SELECT 1 FROM threads WHERE threads.id = approvals.thread_id AND threads.bot_id = ?)
@@ -7655,7 +7773,9 @@ impl ApprovalQueries {
         Ok(rows
             .into_iter()
             .map(|r| {
-                Self::row_to_domain(r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11)
+                Self::row_to_domain(
+                    r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12,
+                )
             })
             .collect())
     }
@@ -7679,9 +7799,10 @@ impl ApprovalQueries {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at
+            "SELECT id, bot_id, thread_id, run_id, tool_name, tool_label, arguments, risk, status, note, created_at, decided_at, decided_by
              FROM approvals WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?",
         )
         .bind(limit.clamp(1, 200))
@@ -7690,7 +7811,9 @@ impl ApprovalQueries {
         Ok(rows
             .into_iter()
             .map(|r| {
-                Self::row_to_domain(r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11)
+                Self::row_to_domain(
+                    r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12,
+                )
             })
             .collect())
     }
@@ -7702,13 +7825,30 @@ impl ApprovalQueries {
         allowed: bool,
         note: Option<&str>,
     ) -> Result<bool, sqlx::Error> {
+        Self::decide_with_by(pool, id, allowed, note, None).await
+    }
+
+    /// Decide a request and record who decided it in `decided_by`.
+    ///
+    /// Chat surfaces pass the platform sender identity there; surfaces whose
+    /// caller has no identity keep the historical `decide` behaviour
+    /// (`decided_by` stays NULL rather than being overwritten).
+    pub async fn decide_with_by(
+        pool: &SqlitePool,
+        id: Uuid,
+        allowed: bool,
+        note: Option<&str>,
+        decided_by: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
         let status = if allowed { "allowed" } else { "denied" };
         let res = sqlx::query(
-            "UPDATE approvals SET status = ?, note = COALESCE(?, note), decided_at = ?
+            "UPDATE approvals SET status = ?, note = COALESCE(?, note),
+                decided_by = COALESCE(?, decided_by), decided_at = ?
              WHERE id = ? AND status = 'pending'",
         )
         .bind(status)
         .bind(note)
+        .bind(decided_by)
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(id.to_string())
         .execute(pool)
@@ -12906,6 +13046,39 @@ mod telegram_tests {
         assert!(TelegramQueries::consume_pairing(&pool, "hash")
             .await
             .expect("replay")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_telegram_pairing_code_burns_after_max_failures() {
+        let pool = db().await;
+        let bot_id = Uuid::new_v4();
+        TelegramQueries::create_pairing(&pool, "hash", bot_id, 120)
+            .await
+            .expect("pairing");
+        // A miss counts against the live code; below the cap the real code
+        // still works.
+        assert!(TelegramQueries::consume_pairing(&pool, "wrong")
+            .await
+            .expect("miss")
+            .is_none());
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT failed_attempts FROM telegram_pairings WHERE code_hash = 'hash'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("attempts");
+        assert_eq!(attempts, 1);
+        // Remaining failures up to the cap burn the code.
+        for _ in 1..MAX_CHAT_PAIRING_FAILURES {
+            assert!(TelegramQueries::consume_pairing(&pool, "wrong")
+                .await
+                .expect("miss")
+                .is_none());
+        }
+        assert!(TelegramQueries::consume_pairing(&pool, "hash")
+            .await
+            .expect("burned")
             .is_none());
     }
 

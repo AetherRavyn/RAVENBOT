@@ -73,6 +73,12 @@ pub struct ApprovalRequest {
     pub status: ApprovalStatus,
     /// Optional user note attached to the decision
     pub note: Option<String>,
+    /// Who decided, recorded at decision time. Chat surfaces store the
+    /// platform sender identity ("telegram:7 (Ada Lovelace)") so an audit can
+    /// tell which paired-chat user allowed or denied; surfaces that cannot
+    /// identify a sender leave this `None`.
+    #[serde(default)]
+    pub decided_by: Option<String>,
     /// Created timestamp
     pub created_at: DateTime<Utc>,
     /// Decided timestamp
@@ -100,6 +106,7 @@ impl ApprovalRequest {
             risk: risk.into(),
             status: ApprovalStatus::Pending,
             note: None,
+            decided_by: None,
             created_at: Utc::now(),
             decided_at: None,
         }

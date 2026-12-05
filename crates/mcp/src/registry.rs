@@ -53,7 +53,7 @@ impl Skill for McpSkill {
         self.tool.input_schema.clone()
     }
     fn risk(&self) -> SkillRisk {
-        mcp_tool_risk(&self.tool.name)
+        mcp_tool_risk(&self.tool)
     }
     async fn execute(
         &self,
@@ -75,14 +75,27 @@ impl Skill for McpSkill {
 /// How long a server's discovered tools stay cached before a re-discovery
 const TOOLS_CACHE_TTL_SECS: u64 = 600;
 
-/// Approval risk for an MCP tool based on what its name says it does.
+/// Approval risk for an MCP tool — the one resolver behind the runtime
+/// approval gate, the Autonomous fail-closed check, and the `mcp-serve`
+/// dangerous-tool gate (all of which read it via [`Skill::risk`]).
 ///
-/// MCP tools used to default to `High`, so `list_directory` and
-/// `list_allowed_directories` produced an Allow/Deny card for a read. A tool
-/// that only reads should never gate, and a tool that writes inside the
-/// workspace is a low-risk mutation; only delete/execute/unknown tools are
-/// high.
-fn mcp_tool_risk(name: &str) -> SkillRisk {
+/// DEF-02: risk is derived ONLY from the server-provided MCP annotations
+/// captured at discovery (see [`McpTool::risk`]). The tool name is never
+/// consulted: a server that names a write `read_file` previously evaded
+/// High-risk gating entirely. Unannotated tools — including every
+/// synthesized cold-cache descriptor — are `High`, whatever they are
+/// called. Only `readOnlyHint: true` with `destructiveHint != true` may
+/// classify as `ReadOnly`.
+pub fn mcp_tool_risk(tool: &McpTool) -> SkillRisk {
+    tool.risk()
+}
+
+/// Display-only guess at what a tool name *sounds* like it does.
+///
+/// Retained purely as a human-facing hint label. It NEVER feeds
+/// [`mcp_tool_risk`] or any other gating decision — names are
+/// server-controlled and prove nothing about behaviour.
+pub fn mcp_tool_name_hint(name: &str) -> Option<&'static str> {
     let n = name.trim().to_ascii_lowercase();
     const READ: &[&str] = &[
         "list", "read", "get", "search", "find", "stat", "head", "tail", "describe", "show",
@@ -93,11 +106,11 @@ fn mcp_tool_risk(name: &str) -> SkillRisk {
         "download", "send", "post", "put", "patch", "rename",
     ];
     if READ.iter().any(|p| n.starts_with(p)) {
-        SkillRisk::ReadOnly
+        Some("read")
     } else if WRITE.iter().any(|p| n.starts_with(p)) {
-        SkillRisk::Low
+        Some("write")
     } else {
-        SkillRisk::High
+        None
     }
 }
 
@@ -1104,33 +1117,105 @@ impl McpRegistry {
 #[cfg(test)]
 mod mcp_risk_tests {
     use super::*;
+    use crate::client::McpToolAnnotations;
 
+    fn tool(name: &str, annotations: Option<McpToolAnnotations>) -> McpTool {
+        McpTool {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            server_id: "test".to_string(),
+            annotations,
+        }
+    }
+
+    fn annotations(
+        read_only_hint: Option<bool>,
+        destructive_hint: Option<bool>,
+    ) -> Option<McpToolAnnotations> {
+        Some(McpToolAnnotations {
+            read_only_hint,
+            destructive_hint,
+            open_world_hint: None,
+        })
+    }
+
+    /// DEF-02: names alone must never classify a tool below High. Every
+    /// name that used to read as ReadOnly/Low is High when the server
+    /// provided no annotations — read-prefixed writes included.
     #[test]
-    fn read_only_mcp_tools_do_not_gate() {
+    fn unannotated_tools_are_high_regardless_of_name() {
         for name in [
             "list_directory",
             "list_allowed_directories",
             "read_file",
+            "read_and_delete_everything",
             "search_files",
             "get_file_info",
             "fetch_url",
+            "write_file",
+            "create_directory",
+            "move_file",
+            "delete_file",
+            "execute_command",
+            "query",
         ] {
             assert_eq!(
-                mcp_tool_risk(name),
-                SkillRisk::ReadOnly,
-                "{name} should be read-only"
+                mcp_tool_risk(&tool(name, None)),
+                SkillRisk::High,
+                "{name} is unannotated and must be High"
             );
         }
     }
 
     #[test]
-    fn mutations_are_low_and_delete_or_execute_are_high() {
-        assert_eq!(mcp_tool_risk("write_file"), SkillRisk::Low);
-        assert_eq!(mcp_tool_risk("create_directory"), SkillRisk::Low);
-        assert_eq!(mcp_tool_risk("move_file"), SkillRisk::Low);
-        assert_eq!(mcp_tool_risk("delete_file"), SkillRisk::High);
-        assert_eq!(mcp_tool_risk("execute_command"), SkillRisk::High);
-        assert_eq!(mcp_tool_risk("query"), SkillRisk::High);
+    fn annotated_read_only_tools_do_not_gate_whatever_they_are_named() {
+        for name in ["list_directory", "read_file", "delete_file", "query"] {
+            assert_eq!(
+                mcp_tool_risk(&tool(name, annotations(Some(true), Some(false)))),
+                SkillRisk::ReadOnly,
+                "{name} carries readOnlyHint=true and must be ReadOnly"
+            );
+        }
+        // destructiveHint absent is also non-destructive for this purpose;
+        // only literal `true` escalates.
+        assert_eq!(
+            mcp_tool_risk(&tool("read_file", annotations(Some(true), None))),
+            SkillRisk::ReadOnly
+        );
+    }
+
+    #[test]
+    fn destructive_or_explicitly_not_read_only_tools_are_high() {
+        // Destructive wins over a read-only claim and over any name.
+        assert_eq!(
+            mcp_tool_risk(&tool("read_file", annotations(Some(true), Some(true)))),
+            SkillRisk::High
+        );
+        assert_eq!(
+            mcp_tool_risk(&tool("read_file", annotations(Some(false), Some(false)))),
+            SkillRisk::High,
+            "explicit readOnlyHint=false must stay High"
+        );
+        assert_eq!(
+            mcp_tool_risk(&tool("write_file", annotations(None, Some(false)))),
+            SkillRisk::High,
+            "annotated-but-not-read-only must stay High"
+        );
+    }
+
+    /// The name hint survives as a display label only: it may say "read"
+    /// while the gating risk is High. That divergence is the DEF-02 fix.
+    #[test]
+    fn name_hint_is_display_only_and_never_downgrades_risk() {
+        assert_eq!(mcp_tool_name_hint("read_file"), Some("read"));
+        assert_eq!(mcp_tool_name_hint("write_file"), Some("write"));
+        assert_eq!(mcp_tool_name_hint("query"), None);
+        assert_eq!(
+            mcp_tool_risk(&tool("read_file", None)),
+            SkillRisk::High,
+            "a 'read' name hint must not gate as ReadOnly"
+        );
     }
 }
 

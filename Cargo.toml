@@ -14,7 +14,6 @@ members = [
     "crates/scheduler",
     "crates/governance",
     "crates/sync",
-    "crates/ipc",
     "crates/remote",
     "src-tauri",
 ]

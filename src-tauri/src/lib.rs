@@ -7429,10 +7429,12 @@ async fn delete_routine(state: State<'_, AppState>, routine_id: Uuid) -> Result<
 #[tauri::command]
 async fn get_scheduler_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let running = state.scheduler.is_running().await;
+    let cfg = state.scheduler.config();
     Ok(serde_json::json!({
         "running": running,
-        "check_interval_secs": 60,
-        "max_concurrent": 5
+        "check_interval_secs": cfg.check_interval_secs,
+        "max_concurrent": cfg.max_concurrent,
+        "routine_timeout_secs": cfg.routine_timeout_secs
     }))
 }
 

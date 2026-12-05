@@ -19,7 +19,7 @@ pub enum MigrationError {
 /// else, because that is the only thing it can honestly describe: a database
 /// whose `_migrations` table tops out at 23 is at 23, whatever an earlier
 /// constant still says.
-pub const CURRENT_VERSION: i32 = 87;
+pub const CURRENT_VERSION: i32 = 88;
 
 /// SQL for each migration version
 const MIGRATIONS: &[(i32, &str)] = &[
@@ -149,6 +149,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (85, include_str!("migrations/085_sidebar_sections.sql")),
     (86, include_str!("migrations/086_hosted_web_search.sql")),
     (87, include_str!("migrations/087_cli_agents.sql")),
+    (
+        88,
+        include_str!("migrations/088_approval_actor_pairing_attempts.sql"),
+    ),
 ];
 
 /// Split a migration into executable statements without breaking trigger
@@ -487,6 +491,79 @@ CREATE INDEX i ON t(kind);
             ("native".to_string(), None),
             "a pre-v87 bot must stay on the native engine with no CLI config"
         );
+    }
+
+    #[tokio::test]
+    async fn approval_actor_and_pairing_attempts_migration_from_87() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        build_db_through(&pool, 87).await;
+
+        sqlx::query(
+            "INSERT INTO telegram_pairings (code_hash, bot_id, expires_at)
+             VALUES ('hash', 'bot-1', datetime('now', '+5 minutes'))",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy pairing");
+
+        crate::migrations::run(&pool)
+            .await
+            .expect("upgrade from v87 to latest");
+        let version: i32 = sqlx::query_scalar("SELECT MAX(version) FROM _migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("current version");
+        assert_eq!(version, super::CURRENT_VERSION);
+        assert!(
+            super::CURRENT_VERSION >= 88,
+            "this test covers the v88 approval actor / pairing attempts migration"
+        );
+
+        let approvals: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('approvals') WHERE name = 'decided_by'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("approvals columns");
+        assert_eq!(approvals, vec!["decided_by".to_string()]);
+
+        for table in [
+            "telegram_pairings",
+            "slack_pairings",
+            "discord_pairings",
+            "whatsapp_pairings",
+            "teams_pairings",
+        ] {
+            let columns: Vec<(String, String, i64, Option<String>)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('{table}') \
+                     WHERE name = 'failed_attempts'"
+                )))
+                .fetch_all(&pool)
+                .await
+                .expect("pairing columns");
+            assert_eq!(columns.len(), 1, "{table} is missing failed_attempts");
+            assert_eq!(columns[0].1, "INTEGER", "{table}.failed_attempts type");
+            assert_eq!(columns[0].2, 1, "{table}.failed_attempts must be NOT NULL");
+            assert_eq!(
+                columns[0].3.as_deref(),
+                Some("0"),
+                "{table}.failed_attempts must default to 0"
+            );
+        }
+
+        // A pre-v88 pairing row survives with a zero counter.
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT failed_attempts FROM telegram_pairings WHERE code_hash = 'hash'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("legacy attempts");
+        assert_eq!(attempts, 0);
     }
 
     #[tokio::test]

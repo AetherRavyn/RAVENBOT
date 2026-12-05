@@ -10,6 +10,56 @@ use ravenbot_runtime::Runtime;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// The platform user who sent a chat message or tapped an approval card.
+///
+/// Adapters build this from whatever sender identity the platform payload
+/// carries (user id, plus a display name where the platform provides one).
+/// [`ChatActor::decided_by`] is the persisted/audited form, e.g.
+/// `telegram:7 (Ada Lovelace)` or `whatsapp:15551234567` when no display
+/// name is available. Control characters are stripped and lengths capped so
+/// a crafted display name cannot forge extra audit fields or bloat rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatActor {
+    platform: String,
+    id: String,
+    name: Option<String>,
+}
+
+fn clean_identity(value: &str, max_chars: usize) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+impl ChatActor {
+    pub fn new(platform: &str, id: impl AsRef<str>, name: Option<&str>) -> Self {
+        let id = clean_identity(id.as_ref(), 128);
+        let name = name
+            .map(|value| clean_identity(value, 80))
+            .filter(|value| !value.is_empty() && value != &id);
+        Self {
+            platform: clean_identity(platform, 32),
+            id: if id.is_empty() {
+                "unknown".to_string()
+            } else {
+                id
+            },
+            name,
+        }
+    }
+
+    /// `platform:id` plus ` (display name)` when the adapter provided one.
+    pub fn decided_by(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{}:{} ({})", self.platform, self.id, name),
+            None => format!("{}:{}", self.platform, self.id),
+        }
+    }
+}
+
 /// Attribute a run started by an external chat user. The workspace comes from
 /// the account process environment; the actor is the platform's user identity.
 pub async fn attribute_run(
@@ -38,6 +88,7 @@ pub async fn decide_approval(
     thread_id: Uuid,
     approval_id: Uuid,
     allowed: bool,
+    actor: &ChatActor,
 ) -> Result<String, String> {
     let request = ApprovalQueries::get(db.pool(), approval_id)
         .await
@@ -46,23 +97,21 @@ pub async fn decide_approval(
     if request.thread_id != thread_id {
         return Err("That approval belongs to another conversation.".to_string());
     }
-    let decided = ApprovalQueries::decide(db.pool(), approval_id, allowed, None)
-        .await
-        .map_err(|error| error.to_string())?;
+    let decided_by = actor.decided_by();
+    let decided =
+        ApprovalQueries::decide_with_by(db.pool(), approval_id, allowed, None, Some(&decided_by))
+            .await
+            .map_err(|error| error.to_string())?;
     if !decided {
         return Err("That approval was already decided.".to_string());
     }
+    let note = if allowed {
+        format!("Approved from the paired chat by {decided_by}")
+    } else {
+        format!("Denied from the paired chat by {decided_by}")
+    };
     runtime
-        .audit_approval_decision(
-            &request,
-            allowed,
-            "chat",
-            if allowed {
-                None
-            } else {
-                Some("Denied from the paired chat")
-            },
-        )
+        .audit_approval_decision(&request, allowed, &decided_by, Some(&note))
         .await;
     Ok(if allowed {
         "Approved.".to_string()
@@ -263,6 +312,7 @@ pub async fn handle(
     runtime: &Arc<Runtime>,
     thread_id: Uuid,
     text: &str,
+    actor: &ChatActor,
 ) -> Option<Result<String, String>> {
     let command = text.split_whitespace().next().unwrap_or("");
     match command {
@@ -274,7 +324,7 @@ pub async fn handle(
                         .await?
                         .ok_or_else(|| "There is no pending approval.".to_string())?,
                 };
-                decide_approval(db, runtime, thread_id, id, command == "approve").await
+                decide_approval(db, runtime, thread_id, id, command == "approve", actor).await
             }
             .await,
         ),
@@ -354,6 +404,86 @@ mod tests {
             .await
             .expect("create");
         (db, thread.id, question.id)
+    }
+
+    #[test]
+    fn actor_identity_formats_platform_id_and_name() {
+        assert_eq!(
+            ChatActor::new("telegram", "7", Some("Ada Lovelace")).decided_by(),
+            "telegram:7 (Ada Lovelace)"
+        );
+        assert_eq!(
+            ChatActor::new("whatsapp", "15551234567", None).decided_by(),
+            "whatsapp:15551234567"
+        );
+        // A display name equal to the id adds nothing; control chars are cut.
+        assert_eq!(
+            ChatActor::new("slack", "U123", Some("U123")).decided_by(),
+            "slack:U123"
+        );
+        assert_eq!(
+            ChatActor::new("discord", "42", Some("Evil\u{1b}[31m Name")).decided_by(),
+            "discord:42 (Evil[31m Name)"
+        );
+        assert_eq!(
+            ChatActor::new("teams", "", None).decided_by(),
+            "teams:unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_decision_persists_the_sender_and_stays_thread_scoped() {
+        let path = std::env::temp_dir().join(format!("ravenbot-chat-actor-{}.db", Uuid::new_v4()));
+        let db = Database::new(&path).await.expect("temp db");
+        let bot = ravenbot_core::Bot::new("Approver", "assistant");
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .expect("bot");
+        let thread = ravenbot_core::Thread::new(bot.id, "Approvals");
+        ravenbot_db::queries::ThreadQueries::create(db.pool(), &thread)
+            .await
+            .expect("thread");
+        let request = ravenbot_core::ApprovalRequest::pending(
+            bot.id,
+            thread.id,
+            Uuid::new_v4(),
+            "shell_exec",
+            "Run a command",
+            serde_json::json!({ "command": "ls" }),
+            "high",
+        );
+        ApprovalQueries::create(db.pool(), &request)
+            .await
+            .expect("approval");
+        let runtime = Arc::new(Runtime::new(db.clone()));
+        let actor = ChatActor::new("telegram", "7", Some("Ada Lovelace"));
+
+        // Another conversation cannot decide it, and nothing is recorded.
+        let error = decide_approval(&db, &runtime, Uuid::new_v4(), request.id, true, &actor)
+            .await
+            .expect_err("foreign thread");
+        assert!(error.contains("another conversation"), "{error}");
+        let pending = ApprovalQueries::get(db.pool(), request.id)
+            .await
+            .expect("get")
+            .expect("request");
+        assert_eq!(pending.status, ravenbot_core::ApprovalStatus::Pending);
+        assert_eq!(pending.decided_by, None);
+
+        let reply = decide_approval(&db, &runtime, thread.id, request.id, true, &actor)
+            .await
+            .expect("decide");
+        assert_eq!(reply, "Approved.");
+        let decided = ApprovalQueries::get(db.pool(), request.id)
+            .await
+            .expect("get")
+            .expect("request");
+        assert_eq!(decided.status, ravenbot_core::ApprovalStatus::Allowed);
+        assert_eq!(
+            decided.decided_by.as_deref(),
+            Some("telegram:7 (Ada Lovelace)")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

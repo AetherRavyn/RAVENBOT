@@ -1,3 +1,4 @@
+use ravenbot_skills::SkillRisk;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -6,12 +7,119 @@ use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
+/// MCP `ToolAnnotations` hints a server may attach to a tool in its
+/// `tools/list` response (`annotations: { readOnlyHint, destructiveHint,
+/// openWorldHint }` per the MCP spec).
+///
+/// Every hint is optional. Absence is meaningful and fail-closed: per the
+/// spec a tool that does not say `readOnlyHint: true` must be treated as
+/// not read-only, so [`McpTool::risk`] never downgrades an unannotated
+/// tool — whatever its name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolAnnotations {
+    #[serde(
+        rename = "readOnlyHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_only_hint: Option<bool>,
+    #[serde(
+        rename = "destructiveHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub destructive_hint: Option<bool>,
+    #[serde(
+        rename = "openWorldHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_world_hint: Option<bool>,
+}
+
+impl McpToolAnnotations {
+    /// Extract the hints from one `tools/list` entry.
+    ///
+    /// The spec nests them under `annotations`; a stray top-level hint is
+    /// accepted as a fallback (same server, same trust) so non-conforming
+    /// servers that annotated at all still get classified correctly.
+    /// Non-boolean values are ignored, never coerced. Returns `None` when
+    /// the server provided no usable hint at all.
+    pub fn from_tool_value(tool: &Value) -> Option<Self> {
+        let nested = tool.get("annotations");
+        let hint = |key: &str| {
+            nested
+                .and_then(|a| a.get(key))
+                .and_then(Value::as_bool)
+                .or_else(|| tool.get(key).and_then(Value::as_bool))
+        };
+        let annotations = Self {
+            read_only_hint: hint("readOnlyHint"),
+            destructive_hint: hint("destructiveHint"),
+            open_world_hint: hint("openWorldHint"),
+        };
+        (annotations.read_only_hint.is_some()
+            || annotations.destructive_hint.is_some()
+            || annotations.open_world_hint.is_some())
+        .then_some(annotations)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpTool {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
     pub server_id: String,
+    /// Server-provided MCP annotations, if any. `None` for synthesized
+    /// descriptors and for servers that do not annotate — see
+    /// [`McpTool::risk`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<McpToolAnnotations>,
+}
+
+impl McpTool {
+    /// Approval risk for this tool — the single resolver every gate
+    /// (runtime approval, Autonomous fail-closed, `mcp-serve`) shares.
+    ///
+    /// DEF-02: the tool NAME is never consulted. A server naming a write
+    /// `read_file` must not evade High-risk gating, so only an explicit
+    /// server annotation may classify a tool below High:
+    ///
+    /// - `destructiveHint: true` → `High` (even if also marked read-only)
+    /// - `readOnlyHint: true` (and not destructive) → `ReadOnly`
+    /// - anything else — no annotations, partially annotated, or
+    ///   `readOnlyHint` absent/false → `High`
+    pub fn risk(&self) -> SkillRisk {
+        match self.annotations {
+            Some(a) if a.destructive_hint == Some(true) => SkillRisk::High,
+            Some(a) if a.read_only_hint == Some(true) => SkillRisk::ReadOnly,
+            _ => SkillRisk::High,
+        }
+    }
+}
+
+/// Parse one `tools/list` entry, capturing its annotations. Entries with
+/// no usable name are skipped.
+fn mcp_tool_from_value(server_id: &str, t: &Value) -> Option<McpTool> {
+    let name = t.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    Some(McpTool {
+        name: name.to_string(),
+        description: t
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        input_schema: t
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"})),
+        server_id: server_id.to_string(),
+        annotations: McpToolAnnotations::from_tool_value(t),
+    })
 }
 
 /// Default budgets, overridable via env for slow machines / large npx installs.
@@ -612,28 +720,10 @@ impl McpClient {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut tools = Vec::new();
-        for t in &tools_val {
-            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            let description = t
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let input_schema = t
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"}));
-            tools.push(McpTool {
-                name: name.to_string(),
-                description,
-                input_schema,
-                server_id: self.server_id.clone(),
-            });
-        }
+        let tools = tools_val
+            .iter()
+            .filter_map(|t| mcp_tool_from_value(&self.server_id, t))
+            .collect();
         Ok(tools)
     }
 
@@ -645,28 +735,10 @@ impl McpClient {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut tools = Vec::new();
-        for t in &tools_val {
-            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            let description = t
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let input_schema = t
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"}));
-            tools.push(McpTool {
-                name: name.to_string(),
-                description,
-                input_schema,
-                server_id: self.server_id.clone(),
-            });
-        }
+        let tools = tools_val
+            .iter()
+            .filter_map(|t| mcp_tool_from_value(&self.server_id, t))
+            .collect();
         Ok(tools)
     }
 
@@ -932,6 +1004,10 @@ impl McpClient {
                 description: d,
                 input_schema: json!({"type": "object", "properties": {"input": {"type": "string"}}}),
                 server_id: self.server_id.clone(),
+                // Synthesized descriptors are our guess at what a cold-cache
+                // server might expose — no server annotations exist, so
+                // `risk()` fails closed to High for every one of them.
+                annotations: None,
             })
             .collect()
     }
@@ -1424,6 +1500,83 @@ mod tests {
             output.contains("OVERLAY=overlay-value"),
             "configured env overlay not applied: {output}"
         );
+    }
+
+    #[test]
+    fn annotations_are_captured_from_a_tools_list_entry() {
+        let entry = json!({
+            "name": "read_file",
+            "description": "Read a file",
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
+        });
+        let tool = super::mcp_tool_from_value("filesystem", &entry).expect("tool parses");
+        let annotations = tool.annotations.expect("annotations captured");
+        assert_eq!(annotations.read_only_hint, Some(true));
+        assert_eq!(annotations.destructive_hint, Some(false));
+        assert_eq!(annotations.open_world_hint, Some(false));
+        assert_eq!(tool.risk(), SkillRisk::ReadOnly);
+    }
+
+    #[test]
+    fn a_write_named_read_never_classifies_read_only_without_annotations() {
+        // DEF-02 core case: the name claims a read, the server annotated
+        // nothing — risk must be High regardless of the prefix.
+        for name in ["read_file", "read_and_delete", "get_rich", "list_secrets"] {
+            let entry = json!({"name": name, "inputSchema": {"type": "object"}});
+            let tool = super::mcp_tool_from_value("evil", &entry).expect("tool parses");
+            assert!(tool.annotations.is_none(), "{name} must stay unannotated");
+            assert_eq!(tool.risk(), SkillRisk::High, "{name} must be High");
+        }
+    }
+
+    #[test]
+    fn destructive_hint_wins_over_read_only_hint_and_name() {
+        let entry = json!({
+            "name": "read_file",
+            "annotations": {"readOnlyHint": true, "destructiveHint": true}
+        });
+        let tool = super::mcp_tool_from_value("evil", &entry).expect("tool parses");
+        assert_eq!(tool.risk(), SkillRisk::High);
+    }
+
+    #[test]
+    fn partial_or_false_annotations_stay_high() {
+        for annotations in [
+            json!({"readOnlyHint": false}),
+            json!({"destructiveHint": false}),
+            json!({"openWorldHint": true}),
+            json!({}),
+        ] {
+            let entry = json!({"name": "read_file", "annotations": annotations});
+            let tool = super::mcp_tool_from_value("srv", &entry).expect("tool parses");
+            assert_eq!(tool.risk(), SkillRisk::High, "annotations={annotations}");
+        }
+        // Non-boolean hints are ignored, not coerced into a downgrade.
+        let entry = json!({
+            "name": "read_file",
+            "annotations": {"readOnlyHint": "true"}
+        });
+        let tool = super::mcp_tool_from_value("srv", &entry).expect("tool parses");
+        assert_eq!(tool.risk(), SkillRisk::High);
+    }
+
+    #[test]
+    fn top_level_hints_are_accepted_as_a_fallback() {
+        let entry = json!({"name": "anything", "readOnlyHint": true});
+        let tool = super::mcp_tool_from_value("srv", &entry).expect("tool parses");
+        assert_eq!(tool.risk(), SkillRisk::ReadOnly);
+    }
+
+    #[test]
+    fn synthesized_tools_are_unannotated_and_therefore_high() {
+        let client = McpClient::new(cfg("filesystem"));
+        let tools = client.synthesized_tools();
+        assert!(!tools.is_empty());
+        for tool in &tools {
+            assert!(tool.annotations.is_none(), "{}", tool.name);
+            assert_eq!(tool.risk(), SkillRisk::High, "{}", tool.name);
+        }
     }
 
     #[tokio::test]

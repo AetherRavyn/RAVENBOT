@@ -177,6 +177,9 @@ fn hash_code(code: &str) -> String {
 }
 
 async fn pair_channel(db: &Database, code: &str, channel: &str) -> Result<Option<String>, String> {
+    if !crate::chat_throttle::allow_pairing_attempt("slack", channel) {
+        return Ok(None);
+    }
     let Some(bot_id) = SlackQueries::consume_pairing(db.pool(), &hash_code(code))
         .await
         .map_err(|error| error.to_string())?
@@ -448,13 +451,25 @@ async fn handle_interactive(
         return Ok(());
     };
     let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
+    // Slack interactive payloads carry the acting user under `user`.
+    let actor_id = payload
+        .pointer("/user/id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let actor_name = payload
+        .pointer("/user/username")
+        .or_else(|| payload.pointer("/user/name"))
+        .and_then(|value| value.as_str());
+    let actor = crate::chat_commands::ChatActor::new("slack", actor_id, actor_name);
     let result = if let Some((action, id, index)) = crate::chat_commands::parse_card_action(value) {
         match action.as_str() {
             "approve" => {
-                crate::chat_commands::decide_approval(db, runtime, thread_id, id, true).await
+                crate::chat_commands::decide_approval(db, runtime, thread_id, id, true, &actor)
+                    .await
             }
             "deny" => {
-                crate::chat_commands::decide_approval(db, runtime, thread_id, id, false).await
+                crate::chat_commands::decide_approval(db, runtime, thread_id, id, false, &actor)
+                    .await
             }
             "ans" => {
                 let index = index.unwrap_or(usize::MAX);
@@ -799,11 +814,13 @@ async fn handle_event(
                 return Ok(());
             };
             let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
-            let reply = match crate::chat_commands::handle(db, runtime, thread_id, &text).await {
-                Some(Ok(message)) => message,
-                Some(Err(error)) => error,
-                None => "Unknown command.".to_string(),
-            };
+            let actor = crate::chat_commands::ChatActor::new("slack", &actor_id, Some(&actor_name));
+            let reply =
+                match crate::chat_commands::handle(db, runtime, thread_id, &text, &actor).await {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => error,
+                    None => "Unknown command.".to_string(),
+                };
             send_text(client, base, bot_token, channel, thread_ts, &reply).await?;
             Ok(())
         }

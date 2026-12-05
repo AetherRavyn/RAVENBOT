@@ -931,6 +931,9 @@ async fn pair_conversation(
     code: &str,
     context: &ActivityContext,
 ) -> Result<Option<String>, String> {
+    if !crate::chat_throttle::allow_pairing_attempt("teams", &context.conversation_id) {
+        return Ok(None);
+    }
     let Some(bot_id) = TeamsQueries::consume_pairing(db.pool(), &hash_code(code))
         .await
         .map_err(|error| error.to_string())?
@@ -1373,6 +1376,19 @@ async fn handle_activity(
     {
         return Ok(());
     }
+    // Both the card/invoke path below and the text path attribute their
+    // decisions to this sender.
+    let actor_id = activity
+        .pointer("/from/id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("teams-user")
+        .to_string();
+    let actor_name = activity
+        .pointer("/from/name")
+        .and_then(|value| value.as_str())
+        .unwrap_or(&actor_id)
+        .to_string();
+    let actor = crate::chat_commands::ChatActor::new("teams", &actor_id, Some(&actor_name));
     if let Some(value) = activity.get("value").filter(|value| value.is_object()) {
         let action = value
             .get("action")
@@ -1415,6 +1431,7 @@ async fn handle_activity(
                             thread_id,
                             id,
                             action == "approve",
+                            &actor,
                         )
                         .await
                     }
@@ -1443,16 +1460,6 @@ async fn handle_activity(
         .get("text")
         .and_then(|value| value.as_str())
         .unwrap_or("");
-    let actor_id = activity
-        .pointer("/from/id")
-        .and_then(|value| value.as_str())
-        .unwrap_or("teams-user")
-        .to_string();
-    let actor_name = activity
-        .pointer("/from/name")
-        .and_then(|value| value.as_str())
-        .unwrap_or(&actor_id)
-        .to_string();
     let attachments = teams_attachments(state, app_id, app_password, activity).await;
     let recipient_id = activity
         .pointer("/recipient/id")
@@ -1724,14 +1731,19 @@ async fn handle_activity(
                 return Ok(());
             };
             let thread_id = Uuid::parse_str(&link.thread_id).unwrap_or_default();
-            let reply =
-                match crate::chat_commands::handle(&state.db, &state.runtime, thread_id, &text)
-                    .await
-                {
-                    Some(Ok(message)) => message,
-                    Some(Err(error)) => error,
-                    None => "Unknown command.".to_string(),
-                };
+            let reply = match crate::chat_commands::handle(
+                &state.db,
+                &state.runtime,
+                thread_id,
+                &text,
+                &actor,
+            )
+            .await
+            {
+                Some(Ok(message)) => message,
+                Some(Err(error)) => error,
+                None => "Unknown command.".to_string(),
+            };
             state
                 .teams
                 .send_text(

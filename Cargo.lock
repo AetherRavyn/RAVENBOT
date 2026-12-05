@@ -5348,16 +5348,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ravenbot-ipc"
-version = "0.3.0"
-dependencies = [
- "ravenbot-core",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
 name = "ravenbot-mcp"
 version = "0.3.0"
 dependencies = [
