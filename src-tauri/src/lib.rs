@@ -7154,6 +7154,77 @@ pub(crate) async fn execute_routine_instruction(
     execute_routine_instruction_with_context(db, runtime, events, routine, None).await
 }
 
+// ── Shared fleet scheduler wiring (DEF-07) ───────────────────────────────────
+//
+// The desktop setup and the headless daemon are the two fleet owners and used
+// to construct this wiring separately, so scheduler defaults or executor
+// plumbing could drift between them. These helpers are the one construction.
+// Callers still decide *when* to install the executor and start the scheduler
+// (the desktop installs late in setup, the daemon immediately) and supply only
+// the host-specific event/workflow sinks documented at each helper.
+
+/// Build the routine manager and scheduler for a fleet owner.
+///
+/// Both hosts built this with `SchedulerConfig::default()`; keeping the
+/// construction here stops the defaults drifting apart. The returned
+/// scheduler owns a clone of the manager, so callers that do not need the
+/// manager separately may bind it as `_routine_manager`. This does not start
+/// the scheduler or install an executor.
+pub(crate) fn build_scheduler(
+    pool: sqlx::SqlitePool,
+) -> (
+    Arc<ravenbot_scheduler::RoutineManager>,
+    Arc<ravenbot_scheduler::Scheduler>,
+) {
+    let routine_manager = Arc::new(ravenbot_scheduler::RoutineManager::new(pool));
+    let scheduler = Arc::new(ravenbot_scheduler::Scheduler::new(
+        routine_manager.clone(),
+        ravenbot_scheduler::SchedulerConfig::default(),
+    ));
+    (routine_manager, scheduler)
+}
+
+/// The routine executor both hosts install: a due routine runs through
+/// `execute_routine_instruction`. The only host difference is the event
+/// sink — the desktop passes `HostEvents::Tauri(app_handle)` so progress
+/// streams to the window, the daemon passes `HostEvents::Headless`.
+pub(crate) fn routine_executor(
+    db: Database,
+    runtime: Arc<ravenbot_runtime::Runtime>,
+    events: HostEvents,
+) -> ravenbot_scheduler::scheduler::RoutineExecutor {
+    Arc::new(move |routine| {
+        let db = db.clone();
+        let runtime = runtime.clone();
+        let events = events.clone();
+        Box::pin(async move { execute_routine_instruction(&db, &runtime, &events, &routine).await })
+    })
+}
+
+/// Install `executor` on `scheduler` and return it, so the caller hands the
+/// same executor `Arc` to the webhook receiver that the scheduler tick uses.
+pub(crate) async fn install_routine_executor(
+    scheduler: &ravenbot_scheduler::Scheduler,
+    executor: ravenbot_scheduler::scheduler::RoutineExecutor,
+) -> ravenbot_scheduler::scheduler::RoutineExecutor {
+    scheduler.set_executor(executor.clone()).await;
+    executor
+}
+
+/// Build a webhook workflow trigger from a host sink.
+///
+/// The sinks genuinely differ and stay at the call sites: the desktop emits
+/// the Tauri `workflow-trigger` event and the frontend runs the workflow,
+/// while the daemon sends the id into its in-process channel and runs the
+/// workflow in Rust (`daemon::workflow_loop`). Only the `WorkflowTrigger`
+/// wrapping is shared.
+pub(crate) fn make_workflow_trigger<F>(sink: F) -> ravenbot_scheduler::webhook::WorkflowTrigger
+where
+    F: Fn(Uuid) + Send + Sync + 'static,
+{
+    Arc::new(move |workflow_id| sink(workflow_id))
+}
+
 /// Execute a routine with an optional MCP event context.
 pub(crate) async fn execute_routine_instruction_with_context(
     db: &Database,
@@ -26915,11 +26986,9 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             let _ = rt.block_on(runtime.audit_logger().log(&access));
 
             // Store state
-            let routine_manager = Arc::new(ravenbot_scheduler::routine::RoutineManager::new(db.pool().clone()));
-            let scheduler = Arc::new(ravenbot_scheduler::Scheduler::new(
-                routine_manager,
-                ravenbot_scheduler::SchedulerConfig::default(),
-            ));
+            // Shared fleet wiring (DEF-07): the daemon builds its scheduler
+            // through the same helper; see `build_scheduler`.
+            let (_routine_manager, scheduler) = build_scheduler(db.pool().clone());
             app.manage(AppState {
                 db: db.clone(),
                 runtime: runtime.clone(),
@@ -27067,25 +27136,19 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             #[cfg(target_os = "linux")]
             enable_linux_media_capture(app.handle());
 
-            // Install the routine executor: due routines create a thread and really run
-            let exec_app = app.handle().clone();
-            let exec_db = db.clone();
-            let exec_runtime = runtime.clone();
-            let executor: ravenbot_scheduler::scheduler::RoutineExecutor = Arc::new(move |routine| {
-                let app = exec_app.clone();
-                let db = exec_db.clone();
-                let runtime = exec_runtime.clone();
-                Box::pin(async move {
-                    execute_routine_instruction(
-                        &db,
-                        &runtime,
-                        &HostEvents::Tauri(app.clone()),
-                        &routine,
-                    )
-                    .await
-                })
-            });
-            tauri::async_runtime::block_on(scheduler.set_executor(executor.clone()));
+            // Install the routine executor: due routines create a thread and
+            // really run. The executor body is the shared `routine_executor`;
+            // the desktop only supplies the `HostEvents::Tauri` sink (the
+            // daemon supplies `HostEvents::Headless`). Installation stays at
+            // this point in setup, exactly as before.
+            let executor = tauri::async_runtime::block_on(install_routine_executor(
+                &scheduler,
+                routine_executor(
+                    db.clone(),
+                    runtime.clone(),
+                    HostEvents::Tauri(app.handle().clone()),
+                ),
+            ));
 
             // Migrate legacy webhook bearer tokens to the keychain and backfill
             // their hashes before the receiver can route a request.
@@ -27105,13 +27168,15 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             let hook_pool = db.pool().clone();
             let hook_executor = executor.clone();
             let workflow_trigger_app = app.handle().clone();
-            let workflow_trigger: ravenbot_scheduler::webhook::WorkflowTrigger =
-                std::sync::Arc::new(move |workflow_id| {
-                    let _ = workflow_trigger_app.emit(
-                        "workflow-trigger",
-                        serde_json::json!({ "workflow_id": workflow_id.to_string() }),
-                    );
-                });
+            // Desktop sink: emit to the frontend, which runs the workflow.
+            // The daemon instead sends into its in-process channel (see
+            // `daemon::run`); only the trigger wrapping is shared (DEF-07).
+            let workflow_trigger = make_workflow_trigger(move |workflow_id| {
+                let _ = workflow_trigger_app.emit(
+                    "workflow-trigger",
+                    serde_json::json!({ "workflow_id": workflow_id.to_string() }),
+                );
+            });
             let hook_state = app.state::<AppState>();
             match tauri::async_runtime::block_on(async {
                 ravenbot_scheduler::WebhookServer::start(
@@ -33031,5 +33096,45 @@ mod theme_file_tests {
         assert!(!backdrop_magic_ok(b"RIFF\0\0\0\0WAVE", "webp"));
         assert!(backdrop_magic_ok(b"\0\0\0\x18ftypisom", "mp4"));
         assert!(backdrop_magic_ok(&[0x1A, 0x45, 0xDF, 0xA3], "webm"));
+    }
+}
+
+#[cfg(test)]
+mod fleet_wiring_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn build_scheduler_installs_the_same_executor_it_returns() {
+        let path =
+            std::env::temp_dir().join(format!("ravenbot-fleet-wiring-{}.db", Uuid::new_v4()));
+        let db = Database::new(&path).await.expect("temp db");
+        let (_routine_manager, scheduler) = build_scheduler(db.pool().clone());
+
+        let executor: ravenbot_scheduler::scheduler::RoutineExecutor =
+            Arc::new(|_routine| Box::pin(async { Ok(()) }));
+        let installed = install_routine_executor(&scheduler, executor.clone()).await;
+        assert!(
+            Arc::ptr_eq(&installed, &executor),
+            "the webhook receiver must receive the installed executor Arc"
+        );
+
+        // The shared executor factory also constructs for the headless sink.
+        let runtime = Arc::new(ravenbot_runtime::Runtime::new(db.clone()));
+        let _headless_executor =
+            routine_executor(db.clone(), runtime.clone(), HostEvents::Headless);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn make_workflow_trigger_forwards_the_id_to_its_sink() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_seen = seen.clone();
+        let trigger = make_workflow_trigger(move |workflow_id| {
+            sink_seen.lock().expect("sink mutex").push(workflow_id);
+        });
+
+        let workflow_id = Uuid::new_v4();
+        trigger(workflow_id);
+        assert_eq!(*seen.lock().expect("seen mutex"), vec![workflow_id]);
     }
 }

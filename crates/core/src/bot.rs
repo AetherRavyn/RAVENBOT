@@ -1,4 +1,4 @@
-use crate::approval::ApprovalMode;
+use crate::approval::{ApprovalMode, PermissionRule};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +249,11 @@ pub struct BotConfig {
     /// is visible rather than silently producing an identical stranger.
     #[serde(default)]
     pub job_id: Option<String>,
+    /// Resource-pattern permission rules evaluated before the approval-mode
+    /// ladder. Empty (the default, omitted from serialized config so legacy
+    /// config JSON round-trips unchanged) means no rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_rules: Vec<PermissionRule>,
 }
 
 impl Default for BotConfig {
@@ -269,6 +274,7 @@ impl Default for BotConfig {
             hosted_web_search: false,
             working_folder: None,
             job_id: None,
+            permission_rules: Vec::new(),
         }
     }
 }

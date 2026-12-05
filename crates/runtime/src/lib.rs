@@ -492,6 +492,80 @@ fn tool_needs_approval(
     }
 }
 
+/// Primary resource string for permission-rule matching: the first string
+/// argument under `command`, `path`, `url`, `query`, `prompt` (in that
+/// order), falling back to the tool name when none is present.
+fn permission_resource_string(tool_name: &str, arguments: &serde_json::Value) -> String {
+    for key in ["command", "path", "url", "query", "prompt"] {
+        if let Some(value) = arguments.get(key).and_then(|value| value.as_str()) {
+            return value.to_string();
+        }
+    }
+    tool_name.to_string()
+}
+
+/// Outcome of evaluating permission rules for one tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PermissionGate {
+    /// Run without an approval card.
+    RunWithoutApproval,
+    /// Park on an approval card.
+    NeedsApproval,
+    /// Refuse before execution; carries the model-facing refusal reason
+    /// naming the matching rule.
+    Blocked(String),
+}
+
+/// Resolve one tool call against the bot's permission rules and the normal
+/// approval ladder.
+///
+/// This must only be consulted *after* the hard safety classification
+/// (forbidden and dangerous/critical checks): a matching `Allow` rule skips
+/// the approval card but can never bypass those checks, and
+/// `autonomous_critical` (an autonomous-office critical classification)
+/// still parks for a card even when an `Allow` rule matches. A `Deny` rule
+/// blocks in every mode, including `Full`. With no matching rule the
+/// existing [`tool_needs_approval`] ladder decides.
+fn resolve_permission_gate(
+    rules: &[ravenbot_core::PermissionRule],
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    mode: &ravenbot_core::ApprovalMode,
+    risk: ravenbot_skills::SkillRisk,
+    autonomous_critical: bool,
+) -> PermissionGate {
+    let resource = permission_resource_string(tool_name, arguments);
+    match ravenbot_core::permission_rule_effect(rules, tool_name, &resource) {
+        Some(ravenbot_core::PermissionRuleEffect::Deny) => {
+            let pattern = rules
+                .iter()
+                .find(|rule| {
+                    rule.effect == ravenbot_core::PermissionRuleEffect::Deny
+                        && rule.matches(tool_name, &resource)
+                })
+                .map(|rule| rule.pattern.as_str())
+                .unwrap_or("");
+            PermissionGate::Blocked(format!(
+                "permission rule denied {tool_name} (pattern {pattern:?}): \
+                 resource {resource:?} is denied by this bot's permission rules. \
+                 Do NOT retry the same action; choose a different approach and continue."
+            ))
+        }
+        // An autonomous critical classification parks for a card regardless
+        // of an Allow rule; Allow only affects the ordinary approval ladder.
+        _ if autonomous_critical => PermissionGate::NeedsApproval,
+        Some(ravenbot_core::PermissionRuleEffect::Ask) => PermissionGate::NeedsApproval,
+        Some(ravenbot_core::PermissionRuleEffect::Allow) => PermissionGate::RunWithoutApproval,
+        None => {
+            if tool_needs_approval(mode, risk, tool_name) {
+                PermissionGate::NeedsApproval
+            } else {
+                PermissionGate::RunWithoutApproval
+            }
+        }
+    }
+}
+
 /// High-risk tools that remain normal autonomous office work. Anything not
 /// named here fails closed to a critical card; a connector/plugin cannot become
 /// silently autonomous merely by reporting `SkillRisk::High`.
@@ -9576,17 +9650,50 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                         continue;
                     }
                 }
+                let effective_mode = approval_mode_for(policy, bot.approval_mode.clone());
+                // Permission rules are evaluated only here, after the
+                // forbidden and dangerous/critical classification above: an
+                // Allow rule can never bypass those hard checks, and an
+                // autonomous critical classification still parks for a card.
+                // A Deny rule blocks here even in Full mode, through the same
+                // blocked-reason mechanism as the safety refusals above.
+                let autonomous_critical = autonomous && critical_reason.is_some();
+                let needs_approval = match resolve_permission_gate(
+                    &bot.config.permission_rules,
+                    &tool_call.name,
+                    &tool_call.arguments,
+                    &effective_mode,
+                    tool_risk,
+                    autonomous_critical,
+                ) {
+                    PermissionGate::Blocked(reason) => {
+                        let _ = self
+                            .audit_logger
+                            .log_tool_call(
+                                bot.id,
+                                Some(run.id),
+                                Some(run.thread_id),
+                                &format!("tool_blocked:{}", tool_call.name),
+                                serde_json::json!({
+                                    "reason": reason,
+                                    "arguments": tool_call.arguments,
+                                }),
+                            )
+                            .await;
+                        decisions.push(false);
+                        blocked.push(Some(reason));
+                        critical_calls.push(None);
+                        task_previews.push(task_preview);
+                        autonomous_calls.push(autonomous);
+                        continue;
+                    }
+                    PermissionGate::NeedsApproval => true,
+                    PermissionGate::RunWithoutApproval => false,
+                };
                 blocked.push(None);
                 critical_calls.push(critical_reason);
                 task_previews.push(task_preview);
                 autonomous_calls.push(autonomous);
-
-                let effective_mode = approval_mode_for(policy, bot.approval_mode.clone());
-                let needs_approval = if autonomous {
-                    critical_calls.last().is_some_and(|reason| reason.is_some())
-                } else {
-                    tool_needs_approval(&effective_mode, tool_risk, &tool_call.name)
-                };
 
                 if needs_approval {
                     let mut approval_arguments = tool_call.arguments.clone();
@@ -19495,8 +19602,11 @@ mod tool_risk_tests {
 #[cfg(test)]
 mod approval_ladder_tests {
     use super::*;
-    use ravenbot_core::ApprovalMode;
+    use ravenbot_core::{ApprovalMode, PermissionRule, PermissionRuleEffect};
+    use ravenbot_models::{ModelResponse, ToolCall, Usage};
     use ravenbot_skills::SkillRisk;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn unattended_review_parks_high_risk_but_not_low_risk() {
@@ -19574,6 +19684,497 @@ mod approval_ladder_tests {
         assert_eq!(auto, ApprovalMode::Auto);
         assert!(tool_needs_approval(&auto, SkillRisk::High, "http_request"));
         assert!(!tool_needs_approval(&auto, SkillRisk::Low, "memory_save"));
+    }
+
+    fn permission_rule(tool: &str, pattern: &str, effect: PermissionRuleEffect) -> PermissionRule {
+        PermissionRule {
+            tool: tool.to_string(),
+            pattern: pattern.to_string(),
+            effect,
+        }
+    }
+
+    #[test]
+    fn permission_gate_deny_blocks_even_in_full_mode() {
+        let rules = vec![permission_rule(
+            "shell_exec",
+            "touch *",
+            PermissionRuleEffect::Deny,
+        )];
+        let gate = resolve_permission_gate(
+            &rules,
+            "shell_exec",
+            &serde_json::json!({"command": "touch marker"}),
+            &ApprovalMode::Full,
+            SkillRisk::High,
+            false,
+        );
+        match gate {
+            PermissionGate::Blocked(reason) => {
+                assert!(reason.contains("permission rule denied"), "{reason}");
+                assert!(reason.contains("shell_exec"), "{reason}");
+                assert!(reason.contains("touch *"), "{reason}");
+            }
+            other => panic!("expected a blocked gate, got {other:?}"),
+        }
+
+        // A non-matching command runs free in Full mode.
+        assert_eq!(
+            resolve_permission_gate(
+                &rules,
+                "shell_exec",
+                &serde_json::json!({"command": "ls"}),
+                &ApprovalMode::Full,
+                SkillRisk::High,
+                false,
+            ),
+            PermissionGate::RunWithoutApproval
+        );
+    }
+
+    #[test]
+    fn permission_gate_ask_forces_approval_in_auto_for_matching_prefix_only() {
+        let rules = vec![permission_rule(
+            "shell_exec",
+            "git push",
+            PermissionRuleEffect::Ask,
+        )];
+        // Low risk runs free in Auto without a rule; the matching Ask rule
+        // forces a card.
+        assert_eq!(
+            resolve_permission_gate(
+                &rules,
+                "shell_exec",
+                &serde_json::json!({"command": "git push origin main"}),
+                &ApprovalMode::Auto,
+                SkillRisk::Low,
+                false,
+            ),
+            PermissionGate::NeedsApproval
+        );
+        // A non-matching command keeps the ordinary Auto ladder.
+        assert_eq!(
+            resolve_permission_gate(
+                &rules,
+                "shell_exec",
+                &serde_json::json!({"command": "git status"}),
+                &ApprovalMode::Auto,
+                SkillRisk::Low,
+                false,
+            ),
+            PermissionGate::RunWithoutApproval
+        );
+        assert_eq!(
+            resolve_permission_gate(
+                &rules,
+                "shell_exec",
+                &serde_json::json!({"command": "git status"}),
+                &ApprovalMode::Auto,
+                SkillRisk::High,
+                false,
+            ),
+            PermissionGate::NeedsApproval
+        );
+    }
+
+    #[test]
+    fn permission_gate_allow_skips_card_in_ask_mode_but_not_autonomous_critical() {
+        let rules = vec![permission_rule(
+            "memory_save",
+            "",
+            PermissionRuleEffect::Allow,
+        )];
+        let args = serde_json::json!({"prompt": "ship it"});
+        // Low-risk writes ask in Ask mode without a rule.
+        assert!(tool_needs_approval(
+            &ApprovalMode::Ask,
+            SkillRisk::Low,
+            "memory_save"
+        ));
+        assert_eq!(
+            resolve_permission_gate(
+                &rules,
+                "memory_save",
+                &args,
+                &ApprovalMode::Ask,
+                SkillRisk::Low,
+                false,
+            ),
+            PermissionGate::RunWithoutApproval
+        );
+        // An autonomous critical classification still parks for a card:
+        // Allow only affects the ordinary approval ladder.
+        assert_eq!(
+            resolve_permission_gate(
+                &rules,
+                "memory_save",
+                &args,
+                &ApprovalMode::Ask,
+                SkillRisk::Low,
+                true,
+            ),
+            PermissionGate::NeedsApproval
+        );
+    }
+
+    #[test]
+    fn permission_gate_hard_denylist_still_blocks_despite_allow_rule() {
+        let roots = vec![std::env::temp_dir()];
+        let args = serde_json::json!({"command": "rm -rf /"});
+        // The forbidden check from the existing safety tests. In
+        // `execute_run` this runs before the permission gate and continues
+        // past it, so the Allow rule below is never consulted for this call.
+        assert!(
+            ravenbot_skills::safety::forbidden_tool_call_reason("shell_exec", &args, &roots,)
+                .is_some()
+        );
+        let rules = vec![permission_rule(
+            "shell_exec",
+            "rm *",
+            PermissionRuleEffect::Allow,
+        )];
+        assert_eq!(
+            resolve_permission_gate(
+                &rules,
+                "shell_exec",
+                &args,
+                &ApprovalMode::Ask,
+                SkillRisk::High,
+                false,
+            ),
+            PermissionGate::RunWithoutApproval,
+            "the gate alone would allow; the hard check layered before it must win"
+        );
+    }
+
+    #[test]
+    fn permission_resource_string_uses_first_known_key_else_tool_name() {
+        assert_eq!(
+            permission_resource_string(
+                "shell_exec",
+                &serde_json::json!({"path": "a", "command": "b"})
+            ),
+            "b"
+        );
+        assert_eq!(
+            permission_resource_string("file_read", &serde_json::json!({"path": "a"})),
+            "a"
+        );
+        assert_eq!(
+            permission_resource_string("browser_open", &serde_json::json!({"url": "https://x"})),
+            "https://x"
+        );
+        assert_eq!(
+            permission_resource_string("search", &serde_json::json!({"query": "q"})),
+            "q"
+        );
+        assert_eq!(
+            permission_resource_string("memory_save", &serde_json::json!({"prompt": "p"})),
+            "p"
+        );
+        assert_eq!(
+            permission_resource_string("memory_save", &serde_json::json!({"count": 3})),
+            "memory_save"
+        );
+    }
+
+    struct PermissionScriptProvider {
+        calls: AtomicUsize,
+        script: std::sync::Mutex<VecDeque<ModelResponse>>,
+        seen: std::sync::Mutex<Vec<Vec<(String, String)>>>,
+    }
+
+    impl PermissionScriptProvider {
+        fn new(script: Vec<ModelResponse>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                script: std::sync::Mutex::new(script.into()),
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen_text(&self) -> String {
+            self.seen
+                .lock()
+                .expect("seen lock")
+                .iter()
+                .flatten()
+                .map(|(_, content)| content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProviderTrait for PermissionScriptProvider {
+        fn provider_type(&self) -> ravenbot_core::ModelProvider {
+            ravenbot_core::ModelProvider::OpenRouter
+        }
+
+        fn with_model(self: Box<Self>, _model: String) -> Box<dyn ModelProviderTrait> {
+            Box::new(*self)
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDefinition],
+            _temperature: f32,
+            _max_tokens: u32,
+        ) -> Result<ModelResponse, ravenbot_models::ModelError> {
+            unreachable!("the permission tests use complete_stream")
+        }
+
+        async fn complete_stream(
+            &self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+            _temperature: f32,
+            _max_tokens: u32,
+            on_delta: DeltaCallback,
+            _enable_reasoning: bool,
+        ) -> Result<ModelResponse, ravenbot_models::ModelError> {
+            let _round = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen.lock().expect("seen lock").push(
+                messages
+                    .iter()
+                    .map(|message| (message.role.clone(), message.content.clone()))
+                    .collect(),
+            );
+            let response = self
+                .script
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .ok_or_else(|| {
+                    ravenbot_models::ModelError::Provider("script exhausted".to_string())
+                })?;
+            if let Some(content) = &response.content {
+                if !content.is_empty() {
+                    on_delta(StreamChunk::Text(content));
+                }
+            }
+            Ok(response)
+        }
+
+        async fn health_check(&self) -> Result<bool, ravenbot_models::ModelError> {
+            Ok(true)
+        }
+    }
+
+    fn permission_response(content: Option<&str>, tool_calls: Vec<ToolCall>) -> ModelResponse {
+        ModelResponse {
+            content: content.map(str::to_string),
+            tool_calls,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                hosted_search_requests: 0,
+                hosted_search_cost: None,
+            },
+            reasoning: None,
+            sources: Vec::new(),
+            citation_anchors: Vec::new(),
+        }
+    }
+
+    fn permission_tool_call(name: &str, arguments: serde_json::Value, id: &str) -> ToolCall {
+        ToolCall {
+            name: name.to_string(),
+            arguments,
+            id: id.to_string(),
+        }
+    }
+
+    async fn permission_seed(
+        approval_mode: ApprovalMode,
+        rules: Vec<PermissionRule>,
+    ) -> (
+        ravenbot_db::Database,
+        std::path::PathBuf,
+        ravenbot_core::Bot,
+        ravenbot_core::Thread,
+    ) {
+        redirect_data_root_to_temp();
+        let db_path =
+            std::env::temp_dir().join(format!("ravenbot-permission-{}.db", Uuid::new_v4()));
+        let db = ravenbot_db::Database::new(&db_path).await.expect("temp db");
+        let mut bot = ravenbot_core::Bot::new("Permission Rules", "permission rule test");
+        bot.approval_mode = approval_mode;
+        bot.config.permission_rules = rules;
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .expect("insert bot");
+        let thread = ravenbot_core::Thread::new(bot.id, "permission thread");
+        ravenbot_db::queries::ThreadQueries::create(db.pool(), &thread)
+            .await
+            .expect("insert thread");
+        ravenbot_db::queries::MessageQueries::insert(
+            db.pool(),
+            &ravenbot_core::Message::user(thread.id, "touch the marker"),
+        )
+        .await
+        .expect("insert message");
+        (db, db_path, bot, thread)
+    }
+
+    async fn permission_execute(
+        db: &ravenbot_db::Database,
+        bot: &ravenbot_core::Bot,
+        thread: &ravenbot_core::Thread,
+        script: Vec<ModelResponse>,
+    ) -> (Run, String) {
+        let provider = Arc::new(PermissionScriptProvider::new(script));
+        let runtime = Arc::new(Runtime::new(db.clone()));
+        runtime
+            .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
+            .await;
+        // Auto-allow only decides cards that are created; it keeps a broken
+        // gate from parking the test run for the full approval timeout.
+        // Whether a card row exists at all is what these tests assert.
+        runtime.set_auto_allow_approvals(true);
+        let mut run = Run::new(bot.id, thread.id);
+        ravenbot_db::queries::RunQueries::insert(db.pool(), &run)
+            .await
+            .expect("insert run");
+        runtime
+            .execute_run(&mut run)
+            .await
+            .expect("the permission test run finishes");
+        let seen = provider.seen_text();
+        (run, seen)
+    }
+
+    async fn permission_approval_count(db: &ravenbot_db::Database) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM approvals")
+            .fetch_one(db.pool())
+            .await
+            .expect("count approvals")
+    }
+
+    fn permission_touch_script(command: String) -> Vec<ModelResponse> {
+        vec![
+            permission_response(
+                None,
+                vec![permission_tool_call(
+                    "shell_exec",
+                    serde_json::json!({"command": command}),
+                    "call-permission",
+                )],
+            ),
+            permission_response(Some("Finished after the tool."), Vec::new()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn permission_deny_blocks_shell_even_in_full_end_to_end() {
+        let marker =
+            std::env::temp_dir().join(format!("ravenbot-permission-deny-{}", Uuid::new_v4()));
+        let _ = std::fs::remove_file(&marker);
+        let (db, db_path, bot, thread) = permission_seed(
+            ApprovalMode::Full,
+            vec![permission_rule(
+                "shell_exec",
+                "touch *",
+                PermissionRuleEffect::Deny,
+            )],
+        )
+        .await;
+        let (run, seen) = permission_execute(
+            &db,
+            &bot,
+            &thread,
+            permission_touch_script(format!("touch {}", marker.display())),
+        )
+        .await;
+        assert!(
+            matches!(run.outcome, Some(ravenbot_core::RunOutcome::Success { .. })),
+            "a denied call still lets the run finish: {:?}",
+            run.outcome
+        );
+        assert_eq!(
+            permission_approval_count(&db).await,
+            0,
+            "no card for a deny"
+        );
+        assert!(
+            seen.contains("permission rule denied"),
+            "the model must see the rule refusal, saw: {seen}"
+        );
+        assert!(!marker.exists(), "the denied shell call must not run");
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[tokio::test]
+    async fn permission_ask_forces_card_in_full_end_to_end() {
+        let marker =
+            std::env::temp_dir().join(format!("ravenbot-permission-ask-{}", Uuid::new_v4()));
+        let _ = std::fs::remove_file(&marker);
+        let (db, db_path, bot, thread) = permission_seed(
+            ApprovalMode::Full,
+            vec![permission_rule(
+                "shell_exec",
+                "touch *",
+                PermissionRuleEffect::Ask,
+            )],
+        )
+        .await;
+        let (_run, seen) = permission_execute(
+            &db,
+            &bot,
+            &thread,
+            permission_touch_script(format!("touch {}", marker.display())),
+        )
+        .await;
+        assert_eq!(
+            permission_approval_count(&db).await,
+            1,
+            "an Ask rule forces a card even in Full mode"
+        );
+        assert!(
+            !seen.contains("permission rule denied"),
+            "an Ask rule gates but does not refuse the call: {seen}"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[tokio::test]
+    async fn permission_allow_skips_card_in_ask_mode_end_to_end() {
+        let marker =
+            std::env::temp_dir().join(format!("ravenbot-permission-allow-{}", Uuid::new_v4()));
+        let _ = std::fs::remove_file(&marker);
+        let (db, db_path, bot, thread) = permission_seed(
+            ApprovalMode::Ask,
+            vec![permission_rule(
+                "shell_exec",
+                "touch *",
+                PermissionRuleEffect::Allow,
+            )],
+        )
+        .await;
+        let (_run, seen) = permission_execute(
+            &db,
+            &bot,
+            &thread,
+            permission_touch_script(format!("touch {}", marker.display())),
+        )
+        .await;
+        assert_eq!(
+            permission_approval_count(&db).await,
+            0,
+            "an Allow rule lets the call run in Ask mode without a card"
+        );
+        assert!(
+            !seen.contains("permission rule denied"),
+            "an Allow rule must not refuse the call: {seen}"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(&marker);
     }
 }
 

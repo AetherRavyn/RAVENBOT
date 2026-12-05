@@ -1,4 +1,4 @@
-.PHONY: dev build test audit deny sbom lint format release clean security help
+.PHONY: dev build test audit deny sbom lint format coverage release clean security help
 
 # Development
 dev:
@@ -47,6 +47,17 @@ lint:
 format:
 	cargo fmt --all
 
+# Coverage (informational, DEF-11 — see docs/COVERAGE.md)
+# Requires cargo-llvm-cov and the llvm-tools-preview rustup component:
+#   rustup component add llvm-tools-preview
+#   cargo install cargo-llvm-cov   # or: cargo binstall cargo-llvm-cov
+# On Linux this also needs the same system deps as `cargo test --workspace`
+# (see the `test` job in .github/workflows/ci.yml). Mirrors the CI
+# `coverage` job: workspace summary to the terminal plus lcov.info.
+# No thresholds yet — this reports, it does not gate.
+coverage:
+	cargo llvm-cov --workspace --summary-only --lcov --output-path lcov.info
+
 # Clean
 clean:
 	cargo clean
@@ -71,6 +82,7 @@ help:
 	@echo "  sbom      - Generate SBOM"
 	@echo "  lint      - Run linters"
 	@echo "  format    - Format code"
+	@echo "  coverage  - Report Rust workspace coverage (informational)"
 	@echo "  clean     - Clean build artifacts"
 	@echo "  security  - Run all security checks"
 	@echo "  release   - Build release with hardening"

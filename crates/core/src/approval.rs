@@ -34,6 +34,88 @@ impl ApprovalMode {
     }
 }
 
+/// Effect of a matching permission rule.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRuleEffect {
+    /// Run without an approval card (still subject to the hard safety policy).
+    Allow,
+    /// Force an approval card even if the approval mode would not ask.
+    Ask,
+    /// Refuse the tool call before execution, in every approval mode.
+    Deny,
+}
+
+/// One resource-pattern permission rule (OpenCode/Hermes style).
+///
+/// Configured per bot in `BotConfig::permission_rules`. A rule matches when
+/// its tool matches and its pattern matches the call's primary resource
+/// string (command, path, url, ...). Matching is case-sensitive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionRule {
+    /// Tool name this rule applies to, or `"*"` for every tool. Skill-id
+    /// style names are matched exactly as given.
+    pub tool: String,
+    /// Resource pattern: empty matches every resource; a trailing `*` is a
+    /// prefix match; anything else is a substring match.
+    #[serde(default)]
+    pub pattern: String,
+    /// What happens when this rule matches.
+    pub effect: PermissionRuleEffect,
+}
+
+impl PermissionRule {
+    /// Whether this rule applies to `tool` acting on `resource`.
+    pub fn matches(&self, tool: &str, resource: &str) -> bool {
+        if self.tool != "*" && self.tool != tool {
+            return false;
+        }
+        if self.pattern.is_empty() {
+            return true;
+        }
+        match self.pattern.strip_suffix('*') {
+            Some(prefix) => resource.starts_with(prefix),
+            None => resource.contains(self.pattern.as_str()),
+        }
+    }
+}
+
+/// Resolve a tool/resource against `rules`.
+///
+/// Precedence is deny-first, then ask, then allow — deliberately *not*
+/// last-match-wins. The rule list is stored config, not a program: its order
+/// is an artifact of how it was saved or imported, and security posture must
+/// not silently flip when an editor re-saves rules in a different order. A
+/// broad `Allow` (e.g. tool `"*"`, empty pattern) placed after a narrow
+/// `Deny` must not accidentally negate that prohibition, so the fail-closed
+/// effect wins whenever an explicit deny exists. Last-match-wins earns its
+/// keep where layered configs intentionally override each other (later
+/// layers refining earlier ones); this MVP has a single flat per-bot list
+/// with no layering to express, so order independence is the safer and more
+/// predictable semantics.
+pub fn permission_rule_effect(
+    rules: &[PermissionRule],
+    tool: &str,
+    resource: &str,
+) -> Option<PermissionRuleEffect> {
+    let mut saw_allow = false;
+    let mut saw_ask = false;
+    for rule in rules.iter().filter(|rule| rule.matches(tool, resource)) {
+        match rule.effect {
+            PermissionRuleEffect::Deny => return Some(PermissionRuleEffect::Deny),
+            PermissionRuleEffect::Ask => saw_ask = true,
+            PermissionRuleEffect::Allow => saw_allow = true,
+        }
+    }
+    if saw_ask {
+        Some(PermissionRuleEffect::Ask)
+    } else if saw_allow {
+        Some(PermissionRuleEffect::Allow)
+    } else {
+        None
+    }
+}
+
 /// Lifecycle of one approval request
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -110,5 +192,103 @@ impl ApprovalRequest {
             created_at: Utc::now(),
             decided_at: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod permission_rule_tests {
+    use super::*;
+
+    fn rule(tool: &str, pattern: &str, effect: PermissionRuleEffect) -> PermissionRule {
+        PermissionRule {
+            tool: tool.to_string(),
+            pattern: pattern.to_string(),
+            effect,
+        }
+    }
+
+    #[test]
+    fn permission_rule_matching_tool_and_pattern() {
+        // Wildcard and exact tool names; tool match is not a substring match,
+        // and skill-id style names match exactly as given.
+        assert!(rule("*", "", PermissionRuleEffect::Allow).matches("shell_exec", "anything"));
+        assert!(rule("shell_exec", "", PermissionRuleEffect::Allow).matches("shell_exec", "ls"));
+        assert!(!rule("shell", "", PermissionRuleEffect::Allow).matches("shell_exec", "ls"));
+        assert!(rule("skill:deploy", "", PermissionRuleEffect::Ask).matches("skill:deploy", "app"));
+        assert!(!rule("shell_exec", "", PermissionRuleEffect::Allow).matches("file_read", "x"));
+
+        // Empty pattern matches every resource.
+        assert!(rule("shell_exec", "", PermissionRuleEffect::Deny).matches("shell_exec", ""));
+
+        // Trailing '*' is a prefix match (including the bare "*" wildcard).
+        let prefix = rule("shell_exec", "git push*", PermissionRuleEffect::Ask);
+        assert!(prefix.matches("shell_exec", "git push origin main"));
+        assert!(prefix.matches("shell_exec", "git push"));
+        assert!(!prefix.matches("shell_exec", "git pull origin main"));
+        assert!(rule("*", "*", PermissionRuleEffect::Allow).matches("file_read", "src/main.rs"));
+
+        // Otherwise the pattern is a substring match against the resource.
+        let substring = rule("shell_exec", "deploy", PermissionRuleEffect::Deny);
+        assert!(substring.matches("shell_exec", "run deploy now"));
+        assert!(!substring.matches("shell_exec", "run build now"));
+
+        // Matching is case-sensitive on both halves.
+        assert!(!rule("shell_exec", "Deploy", PermissionRuleEffect::Deny)
+            .matches("shell_exec", "deploy now"));
+        assert!(!rule("Shell_Exec", "", PermissionRuleEffect::Allow).matches("shell_exec", "ls"));
+    }
+
+    #[test]
+    fn permission_rule_precedence_is_deny_then_ask_then_allow_regardless_of_order() {
+        let allow = rule("*", "", PermissionRuleEffect::Allow);
+        let ask = rule("shell_exec", "git*", PermissionRuleEffect::Ask);
+        let deny = rule("shell_exec", "git push*", PermissionRuleEffect::Deny);
+
+        // Deny wins over ask and allow in any order.
+        for rules in [
+            vec![allow.clone(), ask.clone(), deny.clone()],
+            vec![deny.clone(), ask.clone(), allow.clone()],
+            vec![ask.clone(), deny.clone(), allow.clone()],
+        ] {
+            assert_eq!(
+                permission_rule_effect(&rules, "shell_exec", "git push origin main"),
+                Some(PermissionRuleEffect::Deny)
+            );
+        }
+
+        // Ask wins over allow in any order.
+        for rules in [vec![allow.clone(), ask.clone()], vec![ask.clone(), allow]] {
+            assert_eq!(
+                permission_rule_effect(&rules, "shell_exec", "git status"),
+                Some(PermissionRuleEffect::Ask)
+            );
+        }
+
+        // Non-matching rules and empty rule sets resolve to None.
+        assert_eq!(
+            permission_rule_effect(&[deny], "shell_exec", "git status"),
+            None
+        );
+        assert_eq!(permission_rule_effect(&[], "shell_exec", "ls"), None);
+    }
+
+    #[test]
+    fn permission_rules_serialize_with_snake_case_effects() {
+        let rule = rule("shell_exec", "rm *", PermissionRuleEffect::Deny);
+        let value = serde_json::to_value(&rule).expect("rule serializes");
+        assert_eq!(value["effect"], "deny");
+        assert_eq!(value["tool"], "shell_exec");
+        assert_eq!(value["pattern"], "rm *");
+        let back: PermissionRule = serde_json::from_value(value).expect("rule deserializes");
+        assert_eq!(back, rule);
+
+        // A missing pattern defaults to the match-all empty pattern.
+        let sparse: PermissionRule = serde_json::from_value(serde_json::json!({
+            "tool": "file_read",
+            "effect": "allow"
+        }))
+        .expect("sparse rule deserializes");
+        assert_eq!(sparse.pattern, "");
+        assert_eq!(sparse.effect, PermissionRuleEffect::Allow);
     }
 }

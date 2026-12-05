@@ -200,3 +200,55 @@ jobs:
       - name: Live Seatbelt contract
         if: runner.os == 'macOS'
         run: cargo test -p ravenbot-sandbox platform_contract_tests -- --ignored --nocapture
+
+  # DEF-11 informational first; gate per-crate thresholds later. This job
+  # publishes a workspace coverage summary + lcov report but must not block
+  # merges yet: `continue-on-error` keeps a broken/threshold-less coverage
+  # run from going red, and there is no baseline to gate on until the
+  # ratchet in docs/COVERAGE.md is in place. Check the job log/artifact
+  # rather than expecting a required check. See docs/COVERAGE.md.
+  # Actions in this job are SHA-pinned (verified via git ls-remote against
+  # upstream tags), following the `format` job above.
+  coverage:
+    name: Coverage (informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust (with llvm-tools-preview)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@408f44a64b3874fed78803e2ebd645c85389b886 # cargo-llvm-cov
+
+      # Same system deps as the `test` job: `cargo llvm-cov --workspace`
+      # compiles and links the Tauri members (src-tauri) exactly like
+      # `cargo test --workspace` does, so it needs the GTK/WebKit/dbus
+      # headers for the same reason. Keep the two lists in sync.
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bubblewrap \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            patchelf \
+            libfuse2 \
+            libssl-dev
+
+      - name: Run coverage (workspace summary + lcov)
+        run: cargo llvm-cov --workspace --summary-only --lcov --output-path lcov.info
+
+      - name: Upload coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: warn

@@ -17,14 +17,13 @@ use ravenbot_db::queries::{
     ApprovalQueries, BotQueries, QuestionQueries, WorkflowQueries, WorkflowTaskRecord,
 };
 use ravenbot_db::Database;
-use ravenbot_scheduler::routine::RoutineManager;
-use ravenbot_scheduler::{Scheduler, SchedulerConfig, WebhookConfig, WebhookServer};
+use ravenbot_scheduler::{WebhookConfig, WebhookServer};
 use uuid::Uuid;
 
 use crate::{
-    bootstrap_runtime, execute_graph_for_host, execute_routine_instruction, fleet,
-    reconcile_startup_state, remote_config_from_settings, remote_enabled_setting, GraphCondition,
-    GraphTask, HostEvents,
+    bootstrap_runtime, build_scheduler, execute_graph_for_host, fleet, install_routine_executor,
+    make_workflow_trigger, reconcile_startup_state, remote_config_from_settings,
+    remote_enabled_setting, routine_executor, GraphCondition, GraphTask, HostEvents,
 };
 
 pub async fn run() -> Result<(), String> {
@@ -127,18 +126,15 @@ pub async fn run() -> Result<(), String> {
         None
     };
 
-    let routine_manager = Arc::new(RoutineManager::new(db.pool().clone()));
-    let scheduler = Arc::new(Scheduler::new(routine_manager, SchedulerConfig::default()));
-    let exec_db = db.clone();
-    let exec_runtime = runtime.clone();
-    let executor: ravenbot_scheduler::scheduler::RoutineExecutor = Arc::new(move |routine| {
-        let db = exec_db.clone();
-        let runtime = exec_runtime.clone();
-        Box::pin(async move {
-            execute_routine_instruction(&db, &runtime, &HostEvents::Headless, &routine).await
-        })
-    });
-    scheduler.set_executor(executor.clone()).await;
+    // Shared fleet wiring (DEF-07): the desktop builds its scheduler through
+    // the same helper; see `build_scheduler`. The executor body is also
+    // shared — this host only supplies the `HostEvents::Headless` sink.
+    let (_routine_manager, scheduler) = build_scheduler(db.pool().clone());
+    let executor = install_routine_executor(
+        &scheduler,
+        routine_executor(db.clone(), runtime.clone(), HostEvents::Headless),
+    )
+    .await;
     let scheduler_task = {
         let scheduler = scheduler.clone();
         tokio::spawn(async move { scheduler.start().await })
@@ -156,11 +152,13 @@ pub async fn run() -> Result<(), String> {
     });
 
     // Workflow webhooks feed the same headless runner as scheduled workflows.
+    // Daemon sink: send into the in-process channel `workflow_loop` drains
+    // (the desktop instead emits a Tauri event for its frontend). Only the
+    // trigger wrapping is shared (DEF-07); see `make_workflow_trigger`.
     let (workflow_tx, workflow_rx) = tokio::sync::mpsc::unbounded_channel::<Uuid>();
-    let workflow_trigger: ravenbot_scheduler::webhook::WorkflowTrigger =
-        Arc::new(move |workflow_id| {
-            let _ = workflow_tx.send(workflow_id);
-        });
+    let workflow_trigger = make_workflow_trigger(move |workflow_id| {
+        let _ = workflow_tx.send(workflow_id);
+    });
     let webhook = match WebhookServer::start(
         db.pool().clone(),
         executor,
