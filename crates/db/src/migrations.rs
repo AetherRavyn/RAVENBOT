@@ -19,7 +19,7 @@ pub enum MigrationError {
 /// else, because that is the only thing it can honestly describe: a database
 /// whose `_migrations` table tops out at 23 is at 23, whatever an earlier
 /// constant still says.
-pub const CURRENT_VERSION: i32 = 88;
+pub const CURRENT_VERSION: i32 = 89;
 
 /// SQL for each migration version
 const MIGRATIONS: &[(i32, &str)] = &[
@@ -153,6 +153,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
         88,
         include_str!("migrations/088_approval_actor_pairing_attempts.sql"),
     ),
+    (89, include_str!("migrations/089_thread_fork_lineage.sql")),
 ];
 
 /// Split a migration into executable statements without breaking trigger

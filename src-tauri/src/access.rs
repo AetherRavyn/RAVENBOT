@@ -55,6 +55,9 @@ const OPERATOR_EXTRA: &[&str] = &[
     "probe_ollama",
     "probe_cli_agent",
     "create_thread",
+    "fork_thread",
+    "export_thread",
+    "import_thread",
     "send_message",
     "steer_thread",
     "regenerate_message",
@@ -476,6 +479,20 @@ mod tests {
             assert!(role_allows("operator", command), "{command}");
             assert!(!role_allows("viewer", command), "{command}");
         }
+    }
+
+    #[test]
+    fn thread_fork_export_and_import_match_create_thread_boundary() {
+        // Fork and import create threads, and a sanitized export carries a
+        // whole transcript out of the workspace: all three sit with
+        // `create_thread` as operator actions, never viewer actions.
+        for command in ["fork_thread", "export_thread", "import_thread"] {
+            assert!(role_allows("owner", command), "{command}");
+            assert!(role_allows("operator", command), "{command}");
+            assert!(!role_allows("viewer", command), "{command}");
+            assert!(!role_allows("unknown", command), "{command}");
+        }
+        assert!(role_allows("operator", "create_thread"));
     }
 
     #[test]

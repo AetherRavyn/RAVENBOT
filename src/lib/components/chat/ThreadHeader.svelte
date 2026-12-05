@@ -23,11 +23,14 @@
     Clock,
     Cpu,
     DollarSign,
+    Download,
     Ghost,
     GitBranch,
+    GitFork,
     Hash,
     History,
     Image,
+    Loader2,
     MessageSquare,
     Monitor,
     MoreHorizontal,
@@ -114,6 +117,8 @@
 
     worktreeEnabled?: boolean;
     worktreeBusy?: boolean;
+    forkBusy?: boolean;
+    exportBusy?: boolean;
 
     onToggleModelSwitcher: () => void;
     onSelectSwitcherProvider: (id: string) => void;
@@ -126,6 +131,8 @@
     onBeginRenameThread: (thread: ThreadSummary) => void;
     onDeleteThread: (id: string) => void;
     onToggleWorktree: () => void;
+    onForkThread: () => void;
+    onExportThread: () => void;
 
     onOpenSearch: () => void;
     onCloseSearch: () => void;
@@ -202,6 +209,8 @@
     hasActiveRun = false,
     worktreeEnabled = false,
     worktreeBusy = false,
+    forkBusy = false,
+    exportBusy = false,
     onToggleModelSwitcher,
     onSelectSwitcherProvider,
     onSelectSwitcherModel,
@@ -212,6 +221,8 @@
     onBeginRenameThread,
     onDeleteThread,
     onToggleWorktree,
+    onForkThread,
+    onExportThread,
     onOpenSearch,
     onCloseSearch,
     onQueryChange,
@@ -451,6 +462,37 @@
               <p class="px-2 text-[11px] leading-snug text-[var(--text-muted)]">
                 Runs write to a separate checkout until you review and apply them. Requires a clean Git repository; ignored local files are copied for reading, not applied.
               </p>
+            </div>
+
+            <div class="border-t border-[var(--hairline)] px-2 pt-2 pb-1 space-y-1">
+              <button
+                type="button"
+                class="w-full flex items-center gap-2 rounded-xl px-2 py-1.5 text-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-3)]"
+                onclick={() => onForkThread()}
+                disabled={!selectedThreadId || forkBusy}
+                title={t("thread.fork")}
+              >
+                {#if forkBusy}
+                  <Loader2 class="size-3.5 shrink-0 animate-spin" />
+                {:else}
+                  <GitFork class="size-3.5 shrink-0" />
+                {/if}
+                <span class="min-w-0 flex-1 text-left">{t("thread.fork")}</span>
+              </button>
+              <button
+                type="button"
+                class="w-full flex items-center gap-2 rounded-xl px-2 py-1.5 text-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-3)]"
+                onclick={() => onExportThread()}
+                disabled={!selectedThreadId || exportBusy}
+                title={t("thread.export")}
+              >
+                {#if exportBusy}
+                  <Loader2 class="size-3.5 shrink-0 animate-spin" />
+                {:else}
+                  <Download class="size-3.5 shrink-0" />
+                {/if}
+                <span class="min-w-0 flex-1 text-left">{t("thread.export")}</span>
+              </button>
             </div>
           </div>
         {/if}
@@ -746,6 +788,40 @@
                 {t("thread.shareConversation")}
               </button>
             {/if}
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={!selectedThreadId || forkBusy}
+              onclick={() => {
+                onCloseMoreMenu();
+                onForkThread();
+              }}
+            >
+              {#if forkBusy}
+                <Loader2 class="size-3.5 text-[var(--brand-text)] animate-spin" />
+              {:else}
+                <GitFork class="size-3.5 text-[var(--brand-text)]" />
+              {/if}
+              {t("thread.fork")}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={!selectedThreadId || exportBusy}
+              onclick={() => {
+                onCloseMoreMenu();
+                onExportThread();
+              }}
+            >
+              {#if exportBusy}
+                <Loader2 class="size-3.5 text-[var(--brand-text)] animate-spin" />
+              {:else}
+                <Download class="size-3.5 text-[var(--brand-text)]" />
+              {/if}
+              {t("thread.export")}
+            </button>
             <button
               type="button"
               role="menuitem"

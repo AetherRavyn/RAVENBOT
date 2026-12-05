@@ -6864,6 +6864,42 @@ async fn list_threads(state: State<'_, AppState>, bot_id: Uuid) -> Result<Vec<Th
         .map_err(|e| e.to_string())
 }
 
+/// Copy a thread (optionally up to and including `up_to_message_id`) into a
+/// new visible chat thread linked back via `forked_from_id`.
+#[tauri::command]
+async fn fork_thread(
+    state: State<'_, AppState>,
+    thread_id: Uuid,
+    up_to_message_id: Option<Uuid>,
+) -> Result<Thread, String> {
+    ravenbot_db::queries::ThreadQueries::fork_thread(state.db.pool(), thread_id, up_to_message_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Sanitized version-1 export: plain text only, no reasoning/tool payloads
+/// or attachment paths/data (see `ThreadExport` in the db crate).
+#[tauri::command]
+async fn export_thread(
+    state: State<'_, AppState>,
+    thread_id: Uuid,
+) -> Result<ravenbot_db::queries::ThreadExport, String> {
+    ravenbot_db::queries::ThreadQueries::export_thread(state.db.pool(), thread_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Import a version-1 thread export as a new chat thread.
+#[tauri::command]
+async fn import_thread(
+    state: State<'_, AppState>,
+    payload: serde_json::Value,
+) -> Result<Thread, String> {
+    ravenbot_db::queries::ThreadQueries::import_thread(state.db.pool(), payload)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn list_messages(
     state: State<'_, AppState>,
@@ -26593,6 +26629,9 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         duplicate_bot,
         create_thread,
         list_threads,
+        fork_thread,
+        export_thread,
+        import_thread,
         list_messages,
         list_messages_page,
         get_messages_by_ids,

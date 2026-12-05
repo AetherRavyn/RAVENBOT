@@ -88,6 +88,7 @@
   import { makeArtifact } from "$lib/artifact";
   import { artifactStore } from "$lib/artifacts.svelte";
   import { sidePanel } from "$lib/workspace/sidePanel.svelte";
+  import { workspace } from "$lib/workspace.svelte";
   import RoutinesPanel from "$lib/components/RoutinesPanel.svelte";
   import SyncPanel from "$lib/components/SyncPanel.svelte";
   import ComputerPanel from "$lib/components/ComputerPanel.svelte";
@@ -686,6 +687,8 @@
   let showThreadDrawer = $state(false);
   let showThreadDropdown = $state(false);
   let showMoreMenu = $state(false);
+  let forkBusy = $state(false);
+  let exportBusy = $state(false);
   let showRoutines = $state(false);
   let showSync = $state(false);
   let showComputer = $state(false);
@@ -1865,6 +1868,76 @@
     }
   }
 
+  /** `<title-slug>-export.json` for the thread export download. */
+  function threadExportFilename(title: unknown): string {
+    const slug = String(title ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80)
+      .replace(/-+$/g, "");
+    return `${slug || "thread"}-export.json`;
+  }
+
+  /**
+   * Fork the selected thread and switch to the copy. `loadMessages` is the
+   * ordinary thread-select path (remembers the selection, loads the copied
+   * transcript), the same one `onSelectThread` uses.
+   */
+  async function forkCurrentThread() {
+    const threadId = selectedThreadId;
+    if (!threadId || forkBusy) return;
+    forkBusy = true;
+    showThreadDropdown = false;
+    showMoreMenu = false;
+    try {
+      const forked: any = await workspace.forkThread(threadId);
+      if (!forked?.id) throw new Error("Fork returned no thread");
+      threads = [forked, ...threads.filter((t) => t.id !== forked.id)];
+      await loadMessages(forked.id);
+      const title = String(forked.title || t("thread.untitled"));
+      notify(t("thread.forked", { title }), "success");
+      announce(t("thread.forked", { title }));
+    } catch (e) {
+      notify(t("thread.forkFailed", { error: String(e) }), "error");
+    } finally {
+      forkBusy = false;
+    }
+  }
+
+  /** Download the selected thread's export payload as a JSON file. */
+  async function exportCurrentThread() {
+    const threadId = selectedThreadId;
+    if (!threadId || exportBusy) return;
+    exportBusy = true;
+    showThreadDropdown = false;
+    showMoreMenu = false;
+    try {
+      const payload: any = await workspace.exportThread(threadId);
+      const title = String(payload?.thread?.title || currentThread?.title || "");
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = threadExportFilename(title);
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      const label = title || t("thread.untitled");
+      notify(t("thread.exported", { title: label }), "success");
+      announce(t("thread.exported", { title: label }));
+    } catch (e) {
+      notify(t("thread.exportFailed", { error: String(e) }), "error");
+    } finally {
+      exportBusy = false;
+    }
+  }
+
   async function steerActiveRun(text: string) {
     if (!selectedThreadId || !streamingTool || !activeRunId) return;
     const tempId = "temp-steer-" + Date.now();
@@ -2741,6 +2814,8 @@
     hasActiveRun={Boolean(activeRunId)}
     worktreeEnabled={Boolean(worktree?.enabled)}
     {worktreeBusy}
+    {forkBusy}
+    {exportBusy}
     onToggleModelSwitcher={openModelSwitcher}
     onSelectSwitcherProvider={selectSwitcherRail}
     onSelectSwitcherModel={(id) => {
@@ -2757,6 +2832,8 @@
     }}
     onDeleteThread={(id) => void deleteThread(id)}
     onToggleWorktree={() => void toggleWorktreeIsolation()}
+    onForkThread={() => void forkCurrentThread()}
+    onExportThread={() => void exportCurrentThread()}
     onOpenSearch={() => void openSearch()}
     onCloseSearch={closeSearch}
     onQueryChange={onSearchInput}

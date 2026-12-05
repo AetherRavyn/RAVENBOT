@@ -26,6 +26,15 @@ enum Step {
 struct ScriptedProvider {
     steps: Mutex<VecDeque<Step>>,
     calls: AtomicUsize,
+    /// Every model round's `(role, content)` pairs, in call order. Lets an
+    /// eval assert what a later round actually saw (e.g. a failed delegation
+    /// tool result, or an `ask_user` answer fed back as a tool result)
+    /// instead of trusting the scripted reply blindly.
+    seen: Mutex<Vec<Vec<(String, String)>>>,
+    /// Run synchronously on the first model call only. Used to request a
+    /// resumable pause from inside the first round, exactly where a user
+    /// pressing pause mid-run would land.
+    on_first_call: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ScriptedProvider {
@@ -33,7 +42,17 @@ impl ScriptedProvider {
         Self {
             steps: Mutex::new(steps.into()),
             calls: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+            on_first_call: Mutex::new(None),
         }
+    }
+
+    fn with_first_call_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_first_call.lock().expect("hook lock") = Some(hook);
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 
     fn response(content: Option<&str>, tool_calls: Vec<ToolCall>) -> Step {
@@ -77,14 +96,26 @@ impl ModelProviderTrait for ScriptedProvider {
 
     async fn complete_stream(
         &self,
-        _messages: &[ModelMessage],
+        messages: &[ModelMessage],
         _tools: &[ToolDefinition],
         _temperature: f32,
         _max_tokens: u32,
         on_delta: DeltaCallback,
         _enable_reasoning: bool,
     ) -> Result<ModelResponse, ModelError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let round = self.calls.fetch_add(1, Ordering::SeqCst);
+        if round == 0 {
+            let hook = self.on_first_call.lock().expect("hook lock").clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.seen.lock().expect("seen lock").push(
+            messages
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect(),
+        );
         let step = self
             .steps
             .lock()
@@ -170,6 +201,45 @@ async fn last_assistant(db: &ravenbot_db::Database, thread: Thread) -> String {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// `(user, assistant)` message counts on a thread. Resume/park evals assert
+/// on these to prove a continued run neither drops nor duplicates turns.
+async fn role_counts(db: &ravenbot_db::Database, thread_id: uuid::Uuid) -> (usize, usize) {
+    let messages = ravenbot_db::queries::MessageQueries::list_by_thread(db.pool(), thread_id)
+        .await
+        .unwrap();
+    let user = messages
+        .iter()
+        .filter(|message| message.role == ravenbot_core::MessageRole::User)
+        .count();
+    let assistant = messages
+        .iter()
+        .filter(|message| message.role == ravenbot_core::MessageRole::Assistant)
+        .count();
+    (user, assistant)
+}
+
+async fn persisted_run(db: &ravenbot_db::Database, run_id: uuid::Uuid) -> Run {
+    ravenbot_db::queries::RunQueries::get(db.pool(), run_id)
+        .await
+        .unwrap()
+        .expect("the run row must be persisted")
+}
+
+/// Whether model round `round` (0-based, in provider call order) saw a
+/// `tool`-role message containing `needle`.
+fn seen_tool_result(provider: &ScriptedProvider, round: usize, needle: &str) -> bool {
+    provider
+        .seen
+        .lock()
+        .expect("seen lock")
+        .get(round)
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|(role, content)| role == "tool" && content.contains(needle))
+        })
 }
 
 #[tokio::test]
@@ -908,4 +978,463 @@ async fn eval_non_office_graph_keeps_the_review_gate() {
         snapshot.nodes[&eval.node].state,
         NodeState::Done(_)
     ));
+}
+
+/// Budget hard-stop, mid-run: the first model round spends 15 tokens against
+/// a 10-token HardStop budget, so the run must refuse the *next* model call
+/// rather than spending on a second round — and must fail honestly (Failure
+/// outcome, no fabricated final answer) instead of pretending to finish.
+#[tokio::test]
+async fn eval_budget_hard_stop_halts_mid_run_without_a_second_model_call() {
+    let (db, bot, thread) = seed("budget-hard-stop").await;
+    // `Budget::new` defaults to HardStop; the first scripted round reports
+    // 10 in + 5 out = 15 tokens, over this 10-token ceiling.
+    let budgets = ravenbot_governance::BudgetManager::new(db.pool().clone());
+    budgets
+        .set_budget(&ravenbot_core::Budget::new(
+            bot.id,
+            ravenbot_core::BudgetLimit::Tokens { max: 10 },
+            ravenbot_core::BudgetPeriod::Total,
+        ))
+        .await
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            None,
+            vec![ToolCall {
+                name: "memory_save".to_string(),
+                arguments: serde_json::json!({
+                    "content": "spends the token budget",
+                    "importance": 0.6
+                }),
+                id: "call-budget".to_string(),
+            }],
+        ),
+        ScriptedProvider::response(Some("must not be reached"), Vec::new()),
+    ]));
+    let runtime = Arc::new(Runtime::new(db.clone()));
+    runtime
+        .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
+        .await;
+    runtime.set_auto_allow_approvals(true);
+    let mut run = Run::new(bot.id, thread.id);
+    let run_id = run.id;
+    ravenbot_db::queries::RunQueries::insert(db.pool(), &run)
+        .await
+        .unwrap();
+
+    let error = runtime
+        .execute_run(&mut run)
+        .await
+        .expect_err("an exhausted hard-stop budget must fail the run");
+    assert!(
+        error.to_string().contains("exhausted its budget"),
+        "the user must be told why: {error}"
+    );
+    assert_eq!(
+        provider.call_count(),
+        1,
+        "the budget gate fires before round two, so no second call is spent"
+    );
+    match &run.outcome {
+        Some(RunOutcome::Failure { error }) => {
+            assert!(error.contains("exhausted its budget"), "{error}");
+        }
+        other => panic!("expected a Failure outcome, got {other:?}"),
+    }
+    assert_eq!(run.state, ravenbot_core::RunState::Failed);
+    // Exactly one round was spent and accounted for — in memory, in the
+    // persisted run row, and in the budget ledger.
+    assert_eq!(run.tokens_consumed, 15);
+    assert!(run.model_cost > 0.0, "the spent round must be priced");
+    assert!(
+        (run.cost_estimate - (run.model_cost + run.tool_cost)).abs() < 1e-9,
+        "total must equal model + tool spend"
+    );
+    let persisted = persisted_run(&db, run_id).await;
+    assert_eq!(persisted.tokens_consumed, 15);
+    assert_eq!(persisted.state, ravenbot_core::RunState::Failed);
+    assert!(
+        (persisted.cost_estimate - run.cost_estimate).abs() < 1e-12,
+        "persisted cost must match the in-memory run"
+    );
+    assert_eq!(budgets.get_usage(bot.id).await.unwrap().0, 15);
+    // Honest failure: no final answer was invented, and HardStop never
+    // parked the run on a question card.
+    assert_eq!(role_counts(&db, thread.id).await, (1, 0));
+    let questions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM questions WHERE status = 'pending'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(questions, 0);
+}
+
+/// Delegation failure isolation: the parent delegates, the child's provider
+/// stream ends empty so the child run fails, and the parent still finishes
+/// with its own answer that acknowledges the failure — the child's failure
+/// is reported to the parent as the `delegate` tool result, not fatal to it.
+#[tokio::test]
+async fn eval_delegation_child_failure_does_not_block_the_parent() {
+    let db_path = temp_path("delegation-child-failure");
+    let db = ravenbot_db::Database::new(&db_path).await.expect("temp db");
+    let specialist = Bot::new("Specialist Eval", "does the delegated work");
+    ravenbot_db::queries::BotQueries::insert(db.pool(), &specialist)
+        .await
+        .unwrap();
+    let mut lead = Bot::new("Lead Eval", "delegates then answers");
+    lead.delegate_to = vec![specialist.id];
+    ravenbot_db::queries::BotQueries::insert(db.pool(), &lead)
+        .await
+        .unwrap();
+    let thread = Thread::new(lead.id, "delegation failure thread");
+    ravenbot_db::queries::ThreadQueries::create(db.pool(), &thread)
+        .await
+        .unwrap();
+    ravenbot_db::queries::MessageQueries::insert(
+        db.pool(),
+        &Message::user(thread.id, "ask the specialist for the answer"),
+    )
+    .await
+    .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Parent round 0: hand the work to the specialist.
+        ScriptedProvider::response(
+            None,
+            vec![ToolCall {
+                name: "delegate".to_string(),
+                arguments: serde_json::json!({
+                    "bot_id": specialist.id.to_string(),
+                    "instruction": "Report the answer from the logs"
+                }),
+                id: "call-delegate".to_string(),
+            }],
+        ),
+        // Child round: the stream ends with no text at all, so the child
+        // run fails rather than producing an answer. An empty truncation
+        // is never retried, which keeps this deterministic.
+        Step::Truncate(String::new()),
+        // Parent round 1: answer anyway, noting the failure.
+        ScriptedProvider::response(
+            Some("The specialist failed, so I finished the answer myself."),
+            Vec::new(),
+        ),
+    ]));
+    let runtime = Arc::new(Runtime::new(db.clone()));
+    runtime
+        .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
+        .await;
+    runtime.set_auto_allow_approvals(true);
+    let mut run = Run::new(lead.id, thread.id);
+    ravenbot_db::queries::RunQueries::insert(db.pool(), &run)
+        .await
+        .unwrap();
+
+    runtime
+        .execute_run(&mut run)
+        .await
+        .expect("the parent run must survive a failed delegation");
+    assert!(matches!(run.outcome, Some(RunOutcome::Success { .. })));
+    assert!(last_assistant(&db, thread.clone())
+        .await
+        .contains("specialist failed"));
+    // Parent round 0 + child round + parent round 1.
+    assert_eq!(provider.call_count(), 3);
+    // The failure really reached the parent as the delegate tool result,
+    // rather than the parent's script simply being played blind.
+    assert!(
+        seen_tool_result(&provider, 2, "Delegation to 'Specialist Eval' failed"),
+        "round 2 must see the failed delegation: {:?}",
+        provider.seen.lock().unwrap().get(2)
+    );
+    // Two parent rounds of scripted usage (15 tokens each); the child
+    // billed nothing because its only call errored.
+    assert_eq!(run.tokens_consumed, 30);
+    assert!(run.model_cost > 0.0);
+    assert!((run.cost_estimate - (run.model_cost + run.tool_cost)).abs() < 1e-9);
+
+    // The child ran in its own thread, produced no answer, and its run row
+    // is an honest Failure.
+    let child_threads = ravenbot_db::queries::ThreadQueries::list_by_bot(db.pool(), specialist.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        child_threads.len(),
+        1,
+        "delegation creates the child thread"
+    );
+    assert_eq!(role_counts(&db, child_threads[0].id).await, (1, 0));
+    let (state, outcome, tokens): (String, Option<String>, i64) =
+        sqlx::query_as("SELECT state, outcome, tokens_consumed FROM runs WHERE bot_id = ?")
+            .bind(specialist.id.to_string())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert!(
+        outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome.contains("Failure")),
+        "child outcome must be a Failure: {outcome:?}"
+    );
+    assert_eq!(tokens, 0);
+}
+
+/// Checkpoint/resume: a pause requested during the first model round parks
+/// the run at the tool-round boundary with a checkpoint; calling
+/// `execute_run` again on the same run resumes from that checkpoint and
+/// completes exactly once — the seeded user turn is not duplicated and only
+/// one final assistant answer is persisted.
+#[tokio::test]
+async fn eval_pause_then_resume_from_checkpoint_completes_once() {
+    let (db, bot, thread) = seed("pause-resume").await;
+    let runtime = Arc::new(Runtime::new(db.clone()));
+    let mut run = Run::new(bot.id, thread.id);
+    let run_id = run.id;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            None,
+            vec![ToolCall {
+                name: "memory_save".to_string(),
+                arguments: serde_json::json!({
+                    "content": "fact from before the pause",
+                    "importance": 0.6
+                }),
+                id: "call-pause".to_string(),
+            }],
+        ),
+        ScriptedProvider::response(Some("resumed and finished"), Vec::new()),
+    ]));
+    let pause_runtime = runtime.clone();
+    provider.with_first_call_hook(Arc::new(move || {
+        pause_runtime.request_pause(run_id);
+    }));
+    runtime
+        .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
+        .await;
+    runtime.set_auto_allow_approvals(true);
+    ravenbot_db::queries::RunQueries::insert(db.pool(), &run)
+        .await
+        .unwrap();
+
+    // First execution: parks, it does not fail and does not finish.
+    runtime
+        .execute_run(&mut run)
+        .await
+        .expect("a pause is a resumable stop, not an error");
+    assert_eq!(run.state, ravenbot_core::RunState::Paused);
+    assert!(
+        run.checkpoint.is_some(),
+        "a resume checkpoint must be written"
+    );
+    assert_eq!(provider.call_count(), 1);
+    assert_eq!(role_counts(&db, thread.id).await, (1, 0));
+    let parked = persisted_run(&db, run_id).await;
+    assert_eq!(parked.state, ravenbot_core::RunState::Paused);
+    assert!(parked.checkpoint.is_some());
+
+    // Resume on the same run row: continues from the checkpoint and ends.
+    runtime
+        .execute_run(&mut run)
+        .await
+        .expect("the resumed run completes");
+    assert_eq!(run.state, ravenbot_core::RunState::Completed);
+    assert!(matches!(run.outcome, Some(RunOutcome::Success { .. })));
+    assert!(
+        run.checkpoint.is_none(),
+        "a terminal outcome clears the checkpoint"
+    );
+    assert_eq!(provider.call_count(), 2, "one model round per phase");
+    // No duplicated user turn on resume, and exactly one final answer.
+    assert_eq!(role_counts(&db, thread.id).await, (1, 1));
+    assert!(last_assistant(&db, thread)
+        .await
+        .contains("resumed and finished"));
+    // Both phases billed their scripted round (15 tokens each) and the
+    // totals survived the pause.
+    assert_eq!(run.tokens_consumed, 30);
+    assert!(run.model_cost > 0.0);
+    assert!((run.cost_estimate - (run.model_cost + run.tool_cost)).abs() < 1e-9);
+    let finished = persisted_run(&db, run_id).await;
+    assert_eq!(finished.tokens_consumed, 30);
+    assert_eq!(finished.state, ravenbot_core::RunState::Completed);
+}
+
+/// `ask_user` park/resume: the run pauses on a question card mid-run, the
+/// answer is recorded, and the same run continues to completion with the
+/// answer fed back as the tool result — again without duplicating the
+/// seeded user turn or stacking a second assistant answer.
+#[tokio::test]
+async fn eval_ask_user_question_parks_then_resumes_without_duplicates() {
+    let (db, bot, thread) = seed("ask-user-resume").await;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            None,
+            vec![ToolCall {
+                name: "ask_user".to_string(),
+                arguments: serde_json::json!({
+                    "question": "Which database should I use?",
+                    "header": "Database",
+                    "options": ["Postgres", "SQLite"]
+                }),
+                id: "call-ask".to_string(),
+            }],
+        ),
+        ScriptedProvider::response(Some("Understood, using Postgres."), Vec::new()),
+    ]));
+    let runtime = Arc::new(Runtime::new(db.clone()));
+    runtime
+        .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
+        .await;
+    // Deliberately no auto-allow: the question must actually park.
+    let mut run = Run::new(bot.id, thread.id);
+    ravenbot_db::queries::RunQueries::insert(db.pool(), &run)
+        .await
+        .unwrap();
+    let task_runtime = runtime.clone();
+    let handle = tokio::spawn(async move {
+        let result = task_runtime.execute_run(&mut run).await;
+        (result, run)
+    });
+
+    let question = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let pending = ravenbot_db::queries::QuestionQueries::list_pending_for_thread(
+                db.pool(),
+                thread.id,
+            )
+            .await
+            .unwrap();
+            if let Some(question) = pending.into_iter().next() {
+                return question;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ask_user must park a pending question");
+    assert!(question.question.contains("Which database"));
+    assert_eq!(question.options, vec!["Postgres", "SQLite"]);
+    // Parked means parked: one model round spent, nothing answered yet.
+    assert_eq!(provider.call_count(), 1);
+    assert_eq!(role_counts(&db, thread.id).await, (1, 0));
+
+    assert!(
+        ravenbot_db::queries::QuestionQueries::answer(db.pool(), question.id, "Postgres",)
+            .await
+            .unwrap()
+    );
+    let (result, run) = handle.await.expect("run task joins");
+    result.expect("the run resumes after the answer");
+    assert!(matches!(run.outcome, Some(RunOutcome::Success { .. })));
+    assert_eq!(provider.call_count(), 2);
+    assert!(
+        seen_tool_result(&provider, 1, "Postgres"),
+        "the answer must be fed back as the tool result: {:?}",
+        provider.seen.lock().unwrap().get(1)
+    );
+    assert_eq!(role_counts(&db, thread.id).await, (1, 1));
+    assert!(last_assistant(&db, thread.clone())
+        .await
+        .contains("using Postgres"));
+    assert_eq!(run.tokens_consumed, 30);
+    assert!((run.cost_estimate - (run.model_cost + run.tool_cost)).abs() < 1e-9);
+    let saved = ravenbot_db::queries::QuestionQueries::get(db.pool(), question.id)
+        .await
+        .unwrap()
+        .expect("the question row persists");
+    assert!(matches!(
+        saved.status,
+        ravenbot_core::QuestionStatus::Answered
+    ));
+    assert_eq!(saved.answer.as_deref(), Some("Postgres"));
+}
+
+/// Graph failure isolation: two independent nodes run concurrently and one
+/// fails (its stream ends empty). The survivor must still complete, its
+/// dependent must still run, and only the failed node's dependent is
+/// skipped. Which of the two roots fails is a scheduling race, so the
+/// assertions are written order-agnostically.
+#[tokio::test]
+async fn eval_graph_independent_node_failure_skips_only_its_dependent() {
+    let path = temp_path("graph-node-failure");
+    let db = ravenbot_db::Database::new(&path).await.expect("temp db");
+    let bot = Bot::new("Graph Failure Eval", "graph failure isolation eval");
+    ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+        .await
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step::Truncate(String::new()),
+        ScriptedProvider::response(Some("survivor output"), Vec::new()),
+        ScriptedProvider::response(Some("dependent output"), Vec::new()),
+    ]));
+    let runtime = Arc::new(Runtime::new(db.clone()));
+    runtime
+        .set_provider_override(Some(provider.clone() as Arc<dyn ModelProviderTrait>))
+        .await;
+    runtime.set_auto_allow_approvals(true);
+
+    let mut graph = TaskGraph::new("graph failure isolation eval");
+    let a = graph.add_node(bot.id, "root a");
+    let b = graph.add_node(bot.id, "root b");
+    let a_dependent = graph.add_node(bot.id, "dependent a");
+    let b_dependent = graph.add_node(bot.id, "dependent b");
+    graph.add_edge(a, a_dependent);
+    graph.add_edge(b, b_dependent);
+    let graph = Arc::new(tokio::sync::Mutex::new(graph));
+
+    let blackboard = GraphExecutor::new(runtime, db.clone())
+        .execute(graph.clone())
+        .await
+        .expect("the graph completes despite one failed node");
+    // Root rounds (one failure, one survivor) plus exactly one dependent.
+    assert_eq!(provider.call_count(), 3);
+    assert!(blackboard
+        .data
+        .values()
+        .any(|value| value == "survivor output"));
+    assert!(blackboard
+        .data
+        .values()
+        .any(|value| value == "dependent output"));
+
+    let snapshot = graph.lock().await.clone();
+    let done = snapshot
+        .nodes
+        .values()
+        .filter(|node| matches!(node.state, NodeState::Done(_)))
+        .count();
+    let failed = snapshot
+        .nodes
+        .values()
+        .filter(|node| matches!(node.state, NodeState::Failed(_)))
+        .count();
+    let skipped = snapshot
+        .nodes
+        .values()
+        .filter(|node| matches!(node.state, NodeState::Skipped))
+        .count();
+    assert_eq!(
+        (done, failed, skipped),
+        (2, 1, 1),
+        "states: {:?}",
+        snapshot
+            .nodes
+            .iter()
+            .map(|(id, node)| (id, &node.state))
+            .collect::<Vec<_>>()
+    );
+    let a_failed = matches!(snapshot.nodes[&a].state, NodeState::Failed(_));
+    let b_failed = matches!(snapshot.nodes[&b].state, NodeState::Failed(_));
+    let a_dependent_skipped = matches!(snapshot.nodes[&a_dependent].state, NodeState::Skipped);
+    let b_dependent_skipped = matches!(snapshot.nodes[&b_dependent].state, NodeState::Skipped);
+    assert!(
+        (a_failed && a_dependent_skipped && !b_failed && !b_dependent_skipped)
+            || (b_failed && b_dependent_skipped && !a_failed && !a_dependent_skipped),
+        "only the failed node's dependent may skip; a_failed={a_failed}, \
+         b_failed={b_failed}, a_dep_skipped={a_dependent_skipped}, \
+         b_dep_skipped={b_dependent_skipped}"
+    );
 }

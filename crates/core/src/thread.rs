@@ -74,6 +74,9 @@ pub struct Thread {
     /// Whether the thread belongs in the user-facing history list.
     #[serde(default = "default_true")]
     pub visible: bool,
+    /// Thread this one was forked from, if any (migration 089).
+    #[serde(default)]
+    pub forked_from_id: Option<Uuid>,
     /// Created timestamp
     pub created_at: DateTime<Utc>,
     /// Last updated timestamp
@@ -97,6 +100,7 @@ impl Thread {
             channel_id: None,
             kind: ThreadKind::Chat,
             visible: true,
+            forked_from_id: None,
             created_at: now,
             updated_at: now,
         }

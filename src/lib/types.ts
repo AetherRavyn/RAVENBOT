@@ -113,6 +113,8 @@ export interface Thread {
   kind: ThreadKind;
   /** Whether the thread belongs in the user-facing history list. */
   visible: boolean;
+  /** Thread this one was forked from, if any. */
+  forked_from_id?: string | null;
   created_at: string;
   updated_at: string;
 }

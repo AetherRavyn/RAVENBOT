@@ -227,7 +227,7 @@ listed in P0/P1 where they belong, detailed there.
 | Approval tiers + hardline floor + approval mining | Hermes | M |
 | Frozen-snapshot bounded MEMORY/USER + `session_search` over event log | Hermes | M |
 | Background review (cheap model; defer on local GPU) + skills curator | Hermes | M |
-| Session fork (lineage-preserving), export, step-undo (conversation vs files) | OpenCode / converged | M |
+| Session fork (lineage-preserving), export, step-undo (conversation vs files) | OpenCode / converged | M — **fork + sanitized export/import landed 2026-12-05** (migration 089 lineage, `fork_thread`/`export_thread`/`import_thread`, UI in both thread menus); step-undo separation still pending |
 | Scheduler concurrency + catch-up/misfire policy; single fleet wiring for desktop+daemon | DEF-06/07 | S–M |
 | Channel approval actor attribution; channel pairing attempt limits | DEF-04/05 | S |
 | Windows sandbox backend; macOS Seatbelt real-machine sign-off | DEF-12 | L |

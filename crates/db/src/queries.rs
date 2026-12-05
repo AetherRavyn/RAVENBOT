@@ -1,7 +1,7 @@
 //! Database query functions
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -440,6 +440,55 @@ impl BotQueries {
     }
 }
 
+/// Sanitized thread export payload (version 1).
+///
+/// The shape is a public contract shared with the frontend: only plain
+/// message text, sender labels, timestamps and attachment *names* leave the
+/// database. Reasoning, sources, tool traces/spans, tool arguments/results
+/// and attachment paths/data are deliberately absent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreadExport {
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub exported_at: String,
+    #[serde(default)]
+    pub thread: ThreadExportThread,
+    #[serde(default)]
+    pub messages: Vec<ThreadExportMessage>,
+}
+
+/// Thread metadata carried by a [`ThreadExport`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreadExportThread {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub bot_id: Uuid,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub channel_id: Option<Uuid>,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+/// One sanitized message in a [`ThreadExport`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreadExportMessage {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    /// Attachment names only — never paths or payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+}
+
 /// Thread-related queries
 pub struct ThreadQueries;
 
@@ -459,8 +508,8 @@ impl ThreadQueries {
         thread: &ravenbot_core::Thread,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO threads (id, bot_id, title, is_active, ephemeral, channel_id, kind, visible, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO threads (id, bot_id, title, is_active, ephemeral, channel_id, kind, visible, forked_from_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(thread.id.to_string())
         .bind(thread.bot_id.to_string())
@@ -470,6 +519,7 @@ impl ThreadQueries {
         .bind(thread.channel_id.map(|u| u.to_string()))
         .bind(thread.kind.as_str())
         .bind(thread.visible)
+        .bind(thread.forked_from_id.map(|u| u.to_string()))
         .bind(thread.created_at.to_rfc3339())
         .bind(thread.updated_at.to_rfc3339())
         .execute(&mut *connection)
@@ -512,6 +562,10 @@ impl ThreadQueries {
                         .map(ravenbot_core::ThreadKind::from_db)
                         .unwrap_or_default(),
                     visible: row.visible.unwrap_or(1) != 0,
+                    forked_from_id: row
+                        .forked_from_id
+                        .as_deref()
+                        .and_then(|s| Uuid::parse_str(s).ok()),
                     created_at,
                     updated_at,
                 }))
@@ -557,6 +611,10 @@ impl ThreadQueries {
                         .map(ravenbot_core::ThreadKind::from_db)
                         .unwrap_or_default(),
                     visible: row.visible.unwrap_or(1) != 0,
+                    forked_from_id: row
+                        .forked_from_id
+                        .as_deref()
+                        .and_then(|s| Uuid::parse_str(s).ok()),
                     created_at,
                     updated_at,
                 }
@@ -586,6 +644,273 @@ impl ThreadQueries {
             .fetch_optional(pool)
             .await?;
         Ok(row.map(|(visible,)| visible != 0).unwrap_or(false))
+    }
+
+    fn validation_error(message: impl Into<String>) -> sqlx::Error {
+        sqlx::Error::Decode(message.into().into())
+    }
+
+    /// Copy a thread (optionally up to and including one of its messages)
+    /// into a new visible chat thread, recording the source in
+    /// `forked_from_id`. Messages get new ids; `reply_to_id` is remapped to
+    /// the copy when its target was copied, otherwise dropped. Reactions,
+    /// runs, approvals and questions are not copied.
+    pub async fn fork_thread(
+        pool: &SqlitePool,
+        thread_id: Uuid,
+        up_to_message_id: Option<Uuid>,
+    ) -> Result<ravenbot_core::Thread, sqlx::Error> {
+        let source = Self::get(pool, thread_id)
+            .await?
+            .ok_or_else(|| Self::validation_error("Thread not found."))?;
+        let source_messages = MessageQueries::list_by_thread(pool, thread_id).await?;
+        let copied_source: &[ravenbot_core::Message] = match up_to_message_id {
+            Some(up_to) => {
+                let position = source_messages
+                    .iter()
+                    .position(|message| message.id == up_to)
+                    .ok_or_else(|| {
+                        Self::validation_error("That message does not belong to this thread.")
+                    })?;
+                &source_messages[..=position]
+            }
+            None => &source_messages[..],
+        };
+
+        // The 200-char cap `rename` applies, shared with forks so a long
+        // source title cannot push the copy past it with the suffix.
+        let suffix = " (fork)";
+        let base: String = source
+            .title
+            .chars()
+            .take(200usize.saturating_sub(suffix.chars().count()))
+            .collect();
+        let base = base.trim_end();
+        let title = if base.is_empty() {
+            "Untitled (fork)".to_string()
+        } else {
+            format!("{base}{suffix}")
+        };
+
+        let mut forked = ravenbot_core::Thread::new(source.bot_id, title);
+        forked.channel_id = source.channel_id;
+        forked.ephemeral = source.ephemeral;
+        forked.kind = ravenbot_core::ThreadKind::Chat;
+        forked.visible = true;
+        forked.forked_from_id = Some(source.id);
+
+        let mut id_map: std::collections::HashMap<Uuid, Uuid> = std::collections::HashMap::new();
+        for message in copied_source {
+            id_map.insert(message.id, Uuid::new_v4());
+        }
+        let mut copied_messages: Vec<ravenbot_core::Message> =
+            Vec::with_capacity(copied_source.len());
+        for message in copied_source {
+            let mut copy = message.clone();
+            copy.id = id_map[&message.id];
+            copy.thread_id = forked.id;
+            copy.reply_to_id = message
+                .reply_to_id
+                .and_then(|target| id_map.get(&target).copied());
+            copy.reactions = Vec::new();
+            copied_messages.push(copy);
+        }
+
+        let mut tx = pool.begin().await?;
+        Self::create_on(&mut *tx, &forked).await?;
+        for message in &copied_messages {
+            MessageQueries::insert_on(&mut *tx, message).await?;
+        }
+        tx.commit().await?;
+        Ok(forked)
+    }
+
+    /// Plain-text rendering of one message for a sanitized export.
+    ///
+    /// `Text` keeps only its answer text — reasoning, sources, tool traces
+    /// and spans never leave the database. `Checklist` reduces to its item
+    /// labels. Tool activity and any other structured content become a fixed
+    /// placeholder so arguments/results cannot leak through an export.
+    fn exported_text(content: &ravenbot_core::MessageContent) -> String {
+        match content {
+            ravenbot_core::MessageContent::Text { text, .. } => text.clone(),
+            ravenbot_core::MessageContent::Checklist { items, .. } => items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ravenbot_core::MessageContent::ToolCall { .. }
+            | ravenbot_core::MessageContent::ToolResult { .. } => {
+                "[tool activity omitted in export]".to_string()
+            }
+        }
+    }
+
+    /// An attachment name safe to export: a stray path stored in the name
+    /// field is reduced to its final component.
+    fn exported_attachment_name(name: &str) -> String {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+        if base.is_empty() {
+            name.trim().to_string()
+        } else {
+            base.to_string()
+        }
+    }
+
+    /// Build the sanitized version-1 export for a thread.
+    pub async fn export_thread(
+        pool: &SqlitePool,
+        thread_id: Uuid,
+    ) -> Result<ThreadExport, sqlx::Error> {
+        let source = Self::get(pool, thread_id)
+            .await?
+            .ok_or_else(|| Self::validation_error("Thread not found."))?;
+        let messages = MessageQueries::list_by_thread(pool, thread_id).await?;
+        let exported_messages = messages
+            .iter()
+            .map(|message| ThreadExportMessage {
+                role: match message.role {
+                    ravenbot_core::MessageRole::User => "user",
+                    ravenbot_core::MessageRole::Assistant => "assistant",
+                    ravenbot_core::MessageRole::System => "system",
+                    ravenbot_core::MessageRole::Tool => "tool",
+                }
+                .to_string(),
+                text: Self::exported_text(&message.content),
+                sender_name: message.sender_name.clone(),
+                created_at: message.created_at.to_rfc3339(),
+                attachments: message
+                    .attachments
+                    .iter()
+                    .map(|attachment| Self::exported_attachment_name(&attachment.name))
+                    .collect(),
+            })
+            .collect();
+        Ok(ThreadExport {
+            version: 1,
+            exported_at: chrono::Utc::now().to_rfc3339(),
+            thread: ThreadExportThread {
+                title: source.title.clone(),
+                bot_id: source.bot_id,
+                kind: source.kind.as_str().to_string(),
+                channel_id: source.channel_id,
+                ephemeral: source.ephemeral,
+            },
+            messages: exported_messages,
+        })
+    }
+
+    /// Import a version-1 thread export as a new chat thread.
+    ///
+    /// Validates the version, title, message count and per-message text size
+    /// before writing anything, and requires the payload's bot to exist.
+    /// Messages are inserted as plain text; unknown roles become system
+    /// messages. Attachment names carry no payloads, so no attachments are
+    /// recreated.
+    pub async fn import_thread(
+        pool: &SqlitePool,
+        payload: serde_json::Value,
+    ) -> Result<ravenbot_core::Thread, sqlx::Error> {
+        let export: ThreadExport = serde_json::from_value(payload)
+            .map_err(|error| Self::validation_error(format!("Invalid thread export: {error}")))?;
+        if export.version != 1 {
+            return Err(Self::validation_error("Unsupported thread export version."));
+        }
+        if export.thread.title.trim().is_empty() {
+            return Err(Self::validation_error(
+                "Imported thread title cannot be empty.",
+            ));
+        }
+        if export.thread.title.chars().count() > 200 {
+            return Err(Self::validation_error("Imported thread title is too long."));
+        }
+        if export.messages.len() > 10_000 {
+            return Err(Self::validation_error(
+                "Imported thread has too many messages.",
+            ));
+        }
+        for message in &export.messages {
+            if message.text.chars().count() > 100_000 {
+                return Err(Self::validation_error("An imported message is too long."));
+            }
+        }
+        if BotQueries::get(pool, export.thread.bot_id).await?.is_none() {
+            return Err(Self::validation_error(
+                "Imported thread bot does not exist.",
+            ));
+        }
+        // A channel from another workspace may not exist here; filing the
+        // import under a missing channel would fail the insert outright.
+        let channel_id = match export.thread.channel_id {
+            Some(channel_id) if ChannelQueries::get(pool, channel_id).await?.is_some() => {
+                Some(channel_id)
+            }
+            _ => None,
+        };
+
+        let mut thread =
+            ravenbot_core::Thread::new(export.thread.bot_id, export.thread.title.clone());
+        thread.channel_id = channel_id;
+        thread.ephemeral = export.thread.ephemeral;
+        thread.kind = ravenbot_core::ThreadKind::Chat;
+        thread.visible = true;
+
+        let mut messages: Vec<ravenbot_core::Message> = Vec::with_capacity(export.messages.len());
+        let mut last_created_at: Option<chrono::DateTime<chrono::Utc>> = None;
+        for item in &export.messages {
+            let role = match item.role.to_ascii_lowercase().as_str() {
+                "user" => ravenbot_core::MessageRole::User,
+                "assistant" => ravenbot_core::MessageRole::Assistant,
+                "system" => ravenbot_core::MessageRole::System,
+                _ => ravenbot_core::MessageRole::System,
+            };
+            // Preserve exported timestamps when they parse, but keep the
+            // imported sequence strictly increasing so equal timestamps
+            // cannot reorder the transcript on reload.
+            let mut created_at = chrono::DateTime::parse_from_rfc3339(&item.created_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            if let Some(last) = last_created_at {
+                if created_at <= last {
+                    created_at = last + chrono::Duration::milliseconds(1);
+                }
+            }
+            last_created_at = Some(created_at);
+            messages.push(ravenbot_core::Message {
+                id: Uuid::new_v4(),
+                thread_id: thread.id,
+                role,
+                content: ravenbot_core::MessageContent::Text {
+                    text: item.text.clone(),
+                    sources: Vec::new(),
+                    citation_anchors: Vec::new(),
+                    reasoning: None,
+                    tools: Vec::new(),
+                    spans: Vec::new(),
+                },
+                attachments: Vec::new(),
+                sender_bot_id: None,
+                sender_name: item.sender_name.clone(),
+                reply_to_id: None,
+                reactions: Vec::new(),
+                context_used_tokens: None,
+                context_window_tokens: None,
+                context_compacted: false,
+                context_system_tokens: None,
+                context_tool_tokens: None,
+                context_memory_tokens: None,
+                context_message_tokens: None,
+                created_at,
+            });
+        }
+
+        let mut tx = pool.begin().await?;
+        Self::create_on(&mut *tx, &thread).await?;
+        for message in &messages {
+            MessageQueries::insert_on(&mut *tx, message).await?;
+        }
+        tx.commit().await?;
+        Ok(thread)
     }
 }
 
@@ -15096,5 +15421,373 @@ mod commerce_query_tests {
                 .expect("other day"),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod thread_fork_export_import_tests {
+    use super::*;
+    use crate::migrations;
+
+    async fn db() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        migrations::run(&pool).await.expect("migrations");
+        pool
+    }
+
+    fn at(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("base timestamp")
+            .with_timezone(&chrono::Utc)
+            + chrono::Duration::seconds(seconds)
+    }
+
+    async fn bot_and_thread(
+        pool: &SqlitePool,
+        title: &str,
+    ) -> (ravenbot_core::Bot, ravenbot_core::Thread) {
+        let bot = ravenbot_core::Bot::new("Forker", "fork/export/import test");
+        BotQueries::insert(pool, &bot).await.expect("bot");
+        let thread = ravenbot_core::Thread::new(bot.id, title);
+        ThreadQueries::create(pool, &thread).await.expect("thread");
+        (bot, thread)
+    }
+
+    #[tokio::test]
+    async fn fork_copies_a_subset_with_new_ids_lineage_and_remapped_replies() {
+        let pool = db().await;
+        let (bot, mut source) = bot_and_thread(&pool, "Research").await;
+        source.ephemeral = true;
+        // Re-create is already persisted above; ephemeral is asserted on the
+        // fork only when set before create, so persist it directly here.
+        sqlx::query("UPDATE threads SET ephemeral = 1 WHERE id = ?")
+            .bind(source.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("mark ephemeral");
+
+        let mut first = ravenbot_core::Message::user(source.id, "first question");
+        first.created_at = at(0);
+        let mut answer = ravenbot_core::Message::assistant(source.id, "first answer");
+        answer.created_at = at(10);
+        answer.sender_bot_id = Some(bot.id);
+        answer.sender_name = Some("Forker".to_string());
+        let mut follow_up = ravenbot_core::Message::user(source.id, "follow up");
+        follow_up.created_at = at(20);
+        follow_up.reply_to_id = Some(answer.id);
+        let mut second_answer = ravenbot_core::Message::assistant(source.id, "second answer");
+        second_answer.created_at = at(30);
+        second_answer.reply_to_id = Some(follow_up.id);
+        for message in [&first, &answer, &follow_up, &second_answer] {
+            MessageQueries::insert(&pool, message)
+                .await
+                .expect("message");
+        }
+        ReactionQueries::toggle(&pool, answer.id, "👍")
+            .await
+            .expect("reaction");
+
+        let forked = ThreadQueries::fork_thread(&pool, source.id, Some(follow_up.id))
+            .await
+            .expect("fork up to follow-up");
+        assert_ne!(forked.id, source.id);
+        assert_eq!(forked.bot_id, bot.id);
+        assert_eq!(forked.title, "Research (fork)");
+        assert_eq!(forked.kind, ravenbot_core::ThreadKind::Chat);
+        assert!(forked.visible);
+        assert!(forked.ephemeral, "ephemeral is preserved");
+        assert_eq!(forked.forked_from_id, Some(source.id));
+
+        let reloaded = ThreadQueries::get(&pool, forked.id)
+            .await
+            .expect("reload fork")
+            .expect("fork thread");
+        assert_eq!(reloaded.forked_from_id, Some(source.id));
+
+        let copied = MessageQueries::list_by_thread(&pool, forked.id)
+            .await
+            .expect("fork messages");
+        assert_eq!(copied.len(), 3, "fork truncates inclusively at up_to");
+        let source_ids = [first.id, answer.id, follow_up.id, second_answer.id];
+        for message in &copied {
+            assert!(!source_ids.contains(&message.id), "new message uuids");
+            assert_eq!(message.thread_id, forked.id);
+            assert!(message.reactions.is_empty(), "reactions are not copied");
+        }
+        let texts: Vec<String> = copied
+            .iter()
+            .map(|message| match &message.content {
+                ravenbot_core::MessageContent::Text { text, .. } => text.clone(),
+                other => panic!("expected text, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, vec!["first question", "first answer", "follow up"]);
+        assert_eq!(copied[2].reply_to_id, Some(copied[1].id), "reply remapped");
+        assert_eq!(copied[1].sender_bot_id, Some(bot.id));
+        assert_eq!(copied[1].sender_name.as_deref(), Some("Forker"));
+
+        // Source is untouched, and a full fork carries the reply chain too.
+        assert_eq!(
+            MessageQueries::list_by_thread(&pool, source.id)
+                .await
+                .expect("source messages")
+                .len(),
+            4
+        );
+        let full = ThreadQueries::fork_thread(&pool, source.id, None)
+            .await
+            .expect("full fork");
+        let full_messages = MessageQueries::list_by_thread(&pool, full.id)
+            .await
+            .expect("full fork messages");
+        assert_eq!(full_messages.len(), 4);
+        assert_eq!(full_messages[3].reply_to_id, Some(full_messages[2].id));
+
+        // An up-to id from another thread (or nowhere) is an error and
+        // creates nothing.
+        let before = ThreadQueries::list_by_bot(&pool, bot.id)
+            .await
+            .expect("threads")
+            .len();
+        assert!(
+            ThreadQueries::fork_thread(&pool, source.id, Some(Uuid::new_v4()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            ThreadQueries::list_by_bot(&pool, bot.id)
+                .await
+                .expect("threads")
+                .len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn export_omits_tool_payloads_attachment_paths_and_reasoning() {
+        let pool = db().await;
+        let (_bot, thread) = bot_and_thread(&pool, "Export me").await;
+
+        let mut with_attachment = ravenbot_core::Message::user(thread.id, "hello");
+        with_attachment.created_at = at(0);
+        with_attachment.attachments = vec![ravenbot_core::Attachment {
+            id: Uuid::new_v4(),
+            name: "notes.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            size: 42,
+            path: "/home/someone/secret-dir/notes.pdf".to_string(),
+            data: Some("BASE64SECRET".to_string()),
+            is_image: false,
+        }];
+
+        let mut rich = ravenbot_core::Message::assistant(thread.id, "the answer");
+        rich.created_at = at(10);
+        rich.content = ravenbot_core::MessageContent::Text {
+            text: "the answer".to_string(),
+            sources: vec![ravenbot_core::Source {
+                url: "https://example.com/secret-source".to_string(),
+                title: "Secret source".to_string(),
+                snippet: Some("SOURCE_SNIPPET_SECRET".to_string()),
+                provider: None,
+            }],
+            citation_anchors: Vec::new(),
+            reasoning: Some("REASONING_SECRET".to_string()),
+            tools: vec![ravenbot_core::ToolTrace::new(
+                "run_shell",
+                serde_json::json!({ "cmd": "TOOL_ARG_SECRET" }),
+            )],
+            spans: vec![
+                ravenbot_core::TraceSpan::new("s1", "model", "Model call", 0, 5)
+                    .with_detail("SPAN_SECRET"),
+            ],
+        };
+
+        let mut checklist = ravenbot_core::Message::checklist(
+            thread.id,
+            vec![
+                ravenbot_core::ChecklistItem {
+                    label: "Step one".to_string(),
+                    status: ravenbot_core::ChecklistStatus::Completed,
+                    result: Some("CHECKLIST_RESULT_SECRET".to_string()),
+                    thread_id: None,
+                    bot_id: None,
+                },
+                ravenbot_core::ChecklistItem {
+                    label: "Step two".to_string(),
+                    status: ravenbot_core::ChecklistStatus::Pending,
+                    result: None,
+                    thread_id: None,
+                    bot_id: None,
+                },
+            ],
+        );
+        checklist.created_at = at(20);
+
+        let mut tool_call = ravenbot_core::Message::assistant(thread.id, "ignored");
+        tool_call.created_at = at(30);
+        tool_call.content = ravenbot_core::MessageContent::ToolCall {
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "cmd": "TOOL_ARG_SECRET" }),
+        };
+
+        for message in [&with_attachment, &rich, &checklist, &tool_call] {
+            MessageQueries::insert(&pool, message)
+                .await
+                .expect("message");
+        }
+
+        let export = ThreadQueries::export_thread(&pool, thread.id)
+            .await
+            .expect("export");
+        assert_eq!(export.version, 1);
+        assert!(!export.exported_at.is_empty());
+        assert_eq!(export.thread.title, "Export me");
+        assert_eq!(export.thread.bot_id, _bot.id);
+        assert_eq!(export.thread.kind, "chat");
+        assert_eq!(export.thread.channel_id, None);
+        assert!(!export.thread.ephemeral);
+        assert_eq!(export.messages.len(), 4);
+        assert_eq!(export.messages[0].text, "hello");
+        assert_eq!(export.messages[0].attachments, vec!["notes.pdf"]);
+        assert_eq!(export.messages[1].text, "the answer");
+        assert_eq!(export.messages[2].text, "Step one\nStep two");
+        assert_eq!(export.messages[3].text, "[tool activity omitted in export]");
+
+        let serialized = serde_json::to_string(&export).expect("serialize export");
+        for secret in [
+            "REASONING_SECRET",
+            "secret-source",
+            "SOURCE_SNIPPET_SECRET",
+            "TOOL_ARG_SECRET",
+            "run_shell",
+            "SPAN_SECRET",
+            "CHECKLIST_RESULT_SECRET",
+            "/home/someone",
+            "secret-dir",
+            "BASE64SECRET",
+        ] {
+            assert!(!serialized.contains(secret), "export leaked {secret}");
+        }
+        assert!(serialized.contains("notes.pdf"), "names only are kept");
+    }
+
+    #[tokio::test]
+    async fn import_round_trips_an_export_and_validates_bounds() {
+        let pool = db().await;
+        let (bot, thread) = bot_and_thread(&pool, "Round trip").await;
+
+        let mut first = ravenbot_core::Message::user(thread.id, "hi there");
+        first.created_at = at(0);
+        let mut reply = ravenbot_core::Message::assistant(thread.id, "hello yourself");
+        reply.created_at = at(10);
+        reply.sender_name = Some("Forker".to_string());
+        for message in [&first, &reply] {
+            MessageQueries::insert(&pool, message)
+                .await
+                .expect("message");
+        }
+
+        let export = ThreadQueries::export_thread(&pool, thread.id)
+            .await
+            .expect("export");
+        let payload = serde_json::to_value(&export).expect("export value");
+        let imported = ThreadQueries::import_thread(&pool, payload.clone())
+            .await
+            .expect("import round trip");
+        assert_ne!(imported.id, thread.id);
+        assert_eq!(imported.bot_id, bot.id);
+        assert_eq!(imported.title, "Round trip");
+        assert_eq!(imported.kind, ravenbot_core::ThreadKind::Chat);
+        assert_eq!(imported.forked_from_id, None);
+        let messages = MessageQueries::list_by_thread(&pool, imported.id)
+            .await
+            .expect("imported messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, ravenbot_core::MessageRole::User);
+        assert_eq!(messages[1].role, ravenbot_core::MessageRole::Assistant);
+        assert_eq!(messages[1].sender_name.as_deref(), Some("Forker"));
+        match &messages[1].content {
+            ravenbot_core::MessageContent::Text { text, .. } => {
+                assert_eq!(text, "hello yourself");
+            }
+            other => panic!("expected imported text, got {other:?}"),
+        }
+
+        // Unknown roles (including "tool") import as system text, and a
+        // channel that does not exist here is dropped rather than failing.
+        let manual = ThreadQueries::import_thread(
+            &pool,
+            serde_json::json!({
+                "version": 1,
+                "thread": {
+                    "title": "Manual",
+                    "bot_id": bot.id.to_string(),
+                    "kind": "office",
+                    "channel_id": Uuid::new_v4().to_string(),
+                    "ephemeral": true
+                },
+                "messages": [
+                    { "role": "tool", "text": "tool-ish", "sender_name": "X",
+                      "created_at": "2026-01-02T00:00:00Z" },
+                    { "role": "nonsense", "text": "mystery", "sender_name": null,
+                      "created_at": "2026-01-02T00:00:01Z" }
+                ]
+            }),
+        )
+        .await
+        .expect("manual import");
+        assert_eq!(manual.kind, ravenbot_core::ThreadKind::Chat);
+        assert!(manual.ephemeral);
+        assert_eq!(manual.channel_id, None);
+        let manual_messages = MessageQueries::list_by_thread(&pool, manual.id)
+            .await
+            .expect("manual messages");
+        assert_eq!(manual_messages[0].role, ravenbot_core::MessageRole::System);
+        assert_eq!(manual_messages[1].role, ravenbot_core::MessageRole::System);
+
+        let thread_count = || async {
+            ThreadQueries::list_by_bot(&pool, bot.id)
+                .await
+                .expect("threads")
+                .len()
+        };
+        let before = thread_count().await;
+
+        let mut wrong_version = payload.clone();
+        wrong_version["version"] = serde_json::json!(2);
+        assert!(ThreadQueries::import_thread(&pool, wrong_version)
+            .await
+            .is_err());
+
+        let mut unknown_bot = payload.clone();
+        unknown_bot["thread"]["bot_id"] = serde_json::json!(Uuid::new_v4().to_string());
+        assert!(ThreadQueries::import_thread(&pool, unknown_bot)
+            .await
+            .is_err());
+
+        let mut long_title = payload.clone();
+        long_title["thread"]["title"] = serde_json::json!("a".repeat(201));
+        assert!(ThreadQueries::import_thread(&pool, long_title)
+            .await
+            .is_err());
+
+        let mut long_text = payload.clone();
+        long_text["messages"][0]["text"] = serde_json::json!("a".repeat(100_001));
+        assert!(ThreadQueries::import_thread(&pool, long_text)
+            .await
+            .is_err());
+
+        let mut too_many = payload.clone();
+        too_many["messages"] = serde_json::json!(vec![
+            serde_json::json!({ "role": "user", "text": "x" });
+            10_001
+        ]);
+        assert!(ThreadQueries::import_thread(&pool, too_many).await.is_err());
+
+        assert_eq!(thread_count().await, before, "failed imports write nothing");
     }
 }

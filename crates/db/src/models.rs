@@ -152,6 +152,9 @@ pub struct ThreadRow {
     /// Added in migration 076.
     #[sqlx(default)]
     pub visible: Option<i64>,
+    /// Added in migration 089 (nullable).
+    #[sqlx(default)]
+    pub forked_from_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -147,6 +147,16 @@ class Workspace {
     }
   }
 
+  /** Fork a thread (full thread when `upToMessageId` is null). Returns the new Thread. */
+  async forkThread(threadId: string, upToMessageId: string | null = null) {
+    return invoke<any>("fork_thread", { threadId, upToMessageId });
+  }
+
+  /** Export a thread as a JSON payload ({version, exported_at, thread, messages}). */
+  async exportThread(threadId: string) {
+    return invoke<any>("export_thread", { threadId });
+  }
+
   async createAgent(name: string) {
     const bot = await invoke("create_bot", {
       name,
