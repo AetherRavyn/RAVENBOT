@@ -95,6 +95,122 @@
   // Optional per-agent project folder override (else inherit office/channel)
   let workingFolder = $state("");
 
+  // Execution engine (native LLM loop vs external CLI agent)
+  type EngineId = "native" | "cli";
+  type CliKindId = "opencode" | "claude_code" | "codex" | "pi" | "grok_build" | "custom";
+  let engine = $state<EngineId>("native");
+  let cliKind = $state<CliKindId>("opencode");
+  let cliCommand = $state("");
+  let cliArgs = $state("");
+  let cliWorkingDir = $state("");
+  let cliTimeoutSecs = $state(300);
+  let cliTrustedHost = $state(false);
+  let cliEnv = $state<Record<string, string>>({});
+  let cliEnvText = $state("");
+  let cliProbe = $state<{ state: "idle" | "loading" | "ok" | "error"; message: string }>({
+    state: "idle",
+    message: "",
+  });
+
+  /**
+   * Quote-aware arg splitter for the save path.
+   *
+   * A plain `split(/\s+/)` corrupted quoted values (`--name "a b"` became
+   * `--name`, `"a`, `b"`). Single and double quotes group whitespace, a
+   * backslash escapes the next character outside single quotes, and a token
+   * is only emitted once one has started — so empty tokens from runs of
+   * whitespace never appear. An explicitly quoted empty string still yields
+   * one empty token, as a shell would pass it.
+   */
+  function splitCliArgs(input: string): string[] {
+    const args: string[] = [];
+    let current = "";
+    let quote: "'" | '"' | null = null;
+    let inToken = false;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (quote) {
+        if (ch === quote) {
+          quote = null;
+        } else if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+          current += input[++i];
+        } else {
+          current += ch;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        inToken = true;
+      } else if (ch === "\\") {
+        if (i + 1 < input.length) current += input[++i];
+        inToken = true;
+      } else if (/\s/.test(ch)) {
+        if (inToken) {
+          args.push(current);
+          current = "";
+          inToken = false;
+        }
+      } else {
+        current += ch;
+        inToken = true;
+      }
+    }
+    if (inToken) args.push(current);
+    return args;
+  }
+
+  /** Display form for stored args: quote tokens that would otherwise split. */
+  function formatCliArgs(args: string[]): string {
+    return args
+      .map((arg) =>
+        arg === "" || /[\s'"]/.test(arg)
+          ? `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+          : arg,
+      )
+      .join(" ");
+  }
+
+  /** `KEY=VALUE` per line (the env editor form) → record. Lines without `=` are ignored. */
+  function parseCliEnv(text: string): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      if (!key) continue;
+      out[key] = trimmed.slice(eq + 1).trim();
+    }
+    return out;
+  }
+
+  function formatCliEnv(env: Record<string, string>): string {
+    return Object.entries(env)
+      .map(([key, value]) => `${key}=${value}`)
+      .join("\n");
+  }
+
+  async function probeCliAgent() {
+    cliProbe = { state: "loading", message: t("cli.checking") };
+    try {
+      const res: any = await invoke("probe_cli_agent", {
+        kind: cliKind,
+        command: cliCommand || null,
+      });
+      const detail = String(res?.version || res?.stderr || res?.program || t("cli.noOutput")).trim();
+      cliProbe = res?.ok
+        ? { state: "ok", message: t("cli.probeOk", { detail }) }
+        : { state: "error", message: t("cli.probeError", { detail }) };
+    } catch (e: any) {
+      cliProbe = {
+        state: "error",
+        message: t("cli.probeFailed", { detail: e?.message || String(e) }),
+      };
+    }
+  }
+
   /**
    * Capability narrowing.
    *
@@ -409,6 +525,18 @@
       status: bot.status,
       is_orchestrator: isOrchestrator,
       approval_mode: approvalMode,
+      engine,
+      cli_config: engine === "cli"
+        ? {
+            kind: cliKind,
+            command: cliCommand.trim(),
+            args: splitCliArgs(cliArgs),
+            working_dir: cliWorkingDir.trim() || null,
+            env: parseCliEnv(cliEnvText),
+            timeout_secs: Math.min(3600, Math.max(5, Number(cliTimeoutSecs) || 300)),
+            trusted_host: cliTrustedHost,
+          }
+        : null,
       config: {
         ...bot.config,
         model_provider: modelProvider,
@@ -519,6 +647,7 @@
       customPrompt, isOrchestrator, approvalMode,
       fallbackProvider, maxToolRounds, sandboxTier,
       voiceId, autoRead, hostedSearch, hostControl, workingFolder,
+      engine, cliKind, cliCommand, cliArgs, cliWorkingDir, cliTimeoutSecs, cliTrustedHost, cliEnv, cliEnvText,
       narrowing, capabilityToggles, fsPaths, netDomains,
     }),
   );
@@ -555,6 +684,24 @@
       autoRead = Boolean(bot.config?.auto_read);
       hostControl = Boolean(bot.config?.host_control);
       workingFolder = bot.config?.working_folder || "";
+      // Execution engine + CLI config
+      engine = bot.engine === "cli" ? "cli" : "native";
+      const cc = bot.cli_config ?? null;
+      cliKind = (cc?.kind === "opencode" || cc?.kind === "claude_code" || cc?.kind === "codex" || cc?.kind === "pi" || cc?.kind === "grok_build" || cc?.kind === "custom")
+        ? cc.kind
+        : "opencode";
+      cliCommand = typeof cc?.command === "string" ? cc.command : "";
+      cliArgs = Array.isArray(cc?.args) ? formatCliArgs(cc.args.map(String)) : "";
+      cliWorkingDir = typeof cc?.working_dir === "string" ? cc.working_dir : "";
+      cliTimeoutSecs = typeof cc?.timeout_secs === "number" && Number.isFinite(cc.timeout_secs) ? cc.timeout_secs : 300;
+      cliTrustedHost = Boolean(cc?.trusted_host);
+      // Local first: reading the just-written `cliEnv` state inside this
+      // effect would make the effect depend on it and loop forever.
+      const envObj: Record<string, string> =
+        cc?.env && typeof cc.env === "object" && !Array.isArray(cc.env) ? { ...cc.env } : {};
+      cliEnv = envObj;
+      cliEnvText = formatCliEnv(envObj);
+      cliProbe = { state: "idle", message: "" };
       // Hydrate the capability narrowing from the stored list. An empty list is
       // the "not narrowed" case, and must round-trip as one.
       const stored: any[] = bot.permissions ?? [];
@@ -684,6 +831,152 @@
       <div class="flex-1 overflow-y-auto no-scrollbar px-6 py-4 pb-10">
         {#if activeTab === "model"}
           <div class="space-y-4">
+            <!-- Execution engine -->
+            <div class="space-y-2.5 p-3.5 rounded-2xl bg-[var(--surface-1)]/80 border border-[var(--hairline)]">
+              <div class="flex items-center justify-between">
+                <Label class="text-xs font-bold text-[var(--text-secondary)] flex items-center gap-1.5">
+                  <Cpu class="size-3.5 text-[var(--brand-text)]" /> {t("cli.executionEngine")}
+                </Label>
+                <span class="text-[11px] font-mono text-[var(--text-muted)]">{engine === "cli" ? t("cli.externalCliAgent") : t("cli.builtInLoop")}</span>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  aria-pressed={engine === "native"}
+                  onclick={() => (engine = "native")}
+                  class="p-2.5 rounded-xl border text-left transition-all cursor-pointer {engine === 'native' ? 'border-[var(--brand)] bg-[var(--brand-soft)] ring-1 ring-[var(--brand)]/40' : 'border-[var(--hairline)] bg-[var(--surface-2)] hover:border-[var(--brand)]/40'}"
+                >
+                  <div class="text-xs font-bold text-[var(--text-primary)]">{t("cli.native")}</div>
+                  <div class="text-[11px] text-[var(--text-tertiary)] mt-0.5">{t("cli.nativeHint")}</div>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={engine === "cli"}
+                  onclick={() => (engine = "cli")}
+                  class="p-2.5 rounded-xl border text-left transition-all cursor-pointer {engine === 'cli' ? 'border-[var(--brand)] bg-[var(--brand-soft)] ring-1 ring-[var(--brand)]/40' : 'border-[var(--hairline)] bg-[var(--surface-2)] hover:border-[var(--brand)]/40'}"
+                >
+                  <div class="text-xs font-bold text-[var(--text-primary)]">{t("cli.cliAgent")}</div>
+                  <div class="text-[11px] text-[var(--text-tertiary)] mt-0.5">{t("cli.cliAgentHint")}</div>
+                </button>
+              </div>
+
+              {#if engine === "cli"}
+                <div class="space-y-3 pt-1">
+                  <div class="grid grid-cols-2 gap-3">
+                    <div class="space-y-1.5">
+                      <Label class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("cli.adapter")}</Label>
+                      <SimpleSelect
+                        value={cliKind}
+                        options={[
+                          { value: "opencode", label: "OpenCode" },
+                          { value: "claude_code", label: "Claude Code" },
+                          { value: "codex", label: "Codex CLI" },
+                          { value: "pi", label: "Pi" },
+                          { value: "grok_build", label: "Grok Build (xAI)" },
+                          { value: "custom", label: t("cli.adapterCustom") },
+                        ]}
+                        onValueChange={(v) => (cliKind = v as CliKindId)}
+                        class="h-8"
+                      />
+                    </div>
+                    <div class="space-y-1.5">
+                      <Label for="cli-timeout" class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("cli.timeout")}</Label>
+                      <Input
+                        id="cli-timeout"
+                        type="number"
+                        min="5"
+                        max="3600"
+                        step="1"
+                        bind:value={cliTimeoutSecs}
+                        class="h-8 text-xs bg-[var(--surface-2)] border-[var(--hairline)]"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <Label for="cli-command" class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("cli.commandOverride")}</Label>
+                      <button
+                        type="button"
+                        class="text-[11px] font-bold px-2 py-1 rounded-[var(--radius-sm)] border border-[var(--hairline)] bg-[var(--surface-2)] hover:bg-[var(--surface-3)] disabled:opacity-50"
+                        disabled={cliProbe.state === "loading"}
+                        onclick={probeCliAgent}
+                      >
+                        {cliProbe.state === "loading" ? t("cli.testing") : t("cli.test")}
+                      </button>
+                    </div>
+                    <Input
+                      id="cli-command"
+                      bind:value={cliCommand}
+                      placeholder={cliKind === "custom" ? t("cli.commandCustomPh") : t("cli.commandDefault", { command: cliKind === "opencode" ? "opencode" : cliKind === "claude_code" ? "claude" : cliKind === "codex" ? "codex" : cliKind === "grok_build" ? "grok" : "pi" })}
+                      class="h-8 text-xs font-mono bg-[var(--surface-2)] border-[var(--hairline)]"
+                    />
+                    {#if cliProbe.message}
+                      <p
+                        class="text-[11px] leading-4 {cliProbe.state === 'ok'
+                          ? 'text-success'
+                          : cliProbe.state === 'error'
+                            ? 'text-destructive'
+                            : 'text-[var(--text-muted)]'}"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {cliProbe.message}
+                      </p>
+                    {/if}
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <Label for="cli-args" class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("cli.args")}</Label>
+                    <Input
+                      id="cli-args"
+                      bind:value={cliArgs}
+                      placeholder={t("cli.argsPh")}
+                      class="h-8 text-xs font-mono bg-[var(--surface-2)] border-[var(--hairline)]"
+                    />
+                    <p class="text-[11px] text-[var(--text-muted)]">{t("cli.argsHint")}</p>
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <Label for="cli-working-dir" class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("cli.workingDir")}</Label>
+                    <Input
+                      id="cli-working-dir"
+                      bind:value={cliWorkingDir}
+                      placeholder={t("cli.workingDirPh")}
+                      class="h-8 text-xs font-mono bg-[var(--surface-2)] border-[var(--hairline)]"
+                    />
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <Label for="cli-env" class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("cli.env")}</Label>
+                    <Textarea
+                      id="cli-env"
+                      bind:value={cliEnvText}
+                      placeholder={t("cli.envPh")}
+                      rows={3}
+                      class="font-mono text-xs leading-relaxed bg-[var(--surface-2)] border-[var(--hairline)] text-[var(--text-secondary)]"
+                    />
+                    <p class="text-[11px] text-[var(--text-muted)]">{t("cli.envHint")}</p>
+                  </div>
+
+                  <label class="flex items-start gap-2 text-xs text-[var(--text-secondary)] cursor-pointer p-2 rounded-lg bg-[var(--surface-2)] border border-[var(--hairline)]">
+                    <input type="checkbox" bind:checked={cliTrustedHost} class="mt-0.5 accent-[var(--brand)]" />
+                    <span>
+                      <span class="font-medium text-[var(--text-primary)]">{t("cli.trustedHost")}</span>
+                      <span class="block text-[11px] text-warning/90 mt-0.5">
+                        {t("cli.trustedHostWarn")}
+                      </span>
+                    </span>
+                  </label>
+
+                  <p class="text-[11px] leading-4 text-[var(--text-muted)]">
+                    {t("cli.sandboxHint")}
+                  </p>
+                </div>
+              {/if}
+            </div>
+
             <div class="space-y-2">
               <div class="flex items-center justify-between">
                 <Label class="text-xs font-bold uppercase tracking-wider text-[var(--text-tertiary)]">{t("bot.provider")}</Label>

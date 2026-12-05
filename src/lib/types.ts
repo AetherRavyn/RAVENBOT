@@ -9,6 +9,20 @@ export type SandboxTier = "os_level" | "docker" | "host";
 /** Rust `ApprovalMode`, serialized with `#[serde(rename_all = "snake_case")]`. */
 export type ApprovalMode = "ask" | "auto" | "full";
 
+export type BotEngine = "native" | "cli";
+
+export type CliAgentKind = "opencode" | "claude_code" | "codex" | "pi" | "grok_build" | "custom";
+
+export interface CliAgentConfig {
+  kind: CliAgentKind;
+  command: string;
+  args: string[];
+  working_dir: string | null;
+  env: Record<string, string>;
+  timeout_secs: number;
+  trusted_host: boolean;
+}
+
 export type Permission =
   | { FileSystem: { paths: string[] } }
   | { Network: { domains: string[] } }
@@ -66,6 +80,10 @@ export interface Bot {
   /** Enabled skill ids (empty = all built-ins enabled). */
   skills: string[];
   approval_mode: ApprovalMode;
+  /** Execution engine. */
+  engine?: BotEngine;
+  /** External CLI agent configuration when engine is cli. */
+  cli_config?: CliAgentConfig | null;
   created_at: string;
   updated_at: string;
   last_active_at: string | null;

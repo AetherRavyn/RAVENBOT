@@ -29,6 +29,12 @@ pub struct BotRow {
     pub last_active_at: Option<String>,
     /// Manual sidebar order (migration 020; 0 = never dragged)
     pub sort_order: Option<i64>,
+    /// Execution engine (migration 087; absent on old DBs)
+    #[sqlx(default)]
+    pub engine: Option<String>,
+    /// CLI agent config JSON (migration 087; absent on old DBs)
+    #[sqlx(default)]
+    pub cli_config: Option<String>,
 }
 
 impl BotRow {
@@ -38,6 +44,24 @@ impl BotRow {
         let permissions: Vec<ravenbot_core::Permission> = serde_json::from_str(&self.permissions)?;
         let delegate_to: Vec<Uuid> = serde_json::from_str(&self.delegate_to)?;
         let status = bot_status_from_db(Some(self.status.as_str()));
+        let engine = self
+            .engine
+            .as_deref()
+            .map(ravenbot_core::BotEngine::parse)
+            .unwrap_or_default();
+        // A CLI bot whose stored config cannot be parsed must fail loudly:
+        // silently dropping it to None would make the runtime fall back to its
+        // default CLI agent, running a different agent than the one configured.
+        // A NULL column stays None, and a native bot's (unused) config column
+        // keeps the previous lenient behaviour.
+        let cli_config = match (
+            engine == ravenbot_core::BotEngine::Cli,
+            self.cli_config.as_deref(),
+        ) {
+            (_, None) => None,
+            (true, Some(raw)) => Some(serde_json::from_str::<ravenbot_core::CliAgentConfig>(raw)?),
+            (false, Some(raw)) => serde_json::from_str(raw).ok(),
+        };
 
         Ok(ravenbot_core::Bot {
             id: Uuid::parse_str(&self.id).unwrap_or_default(),
@@ -63,6 +87,8 @@ impl BotRow {
                 .as_deref()
                 .map(ravenbot_core::ApprovalMode::parse)
                 .unwrap_or_default(),
+            engine,
+            cli_config,
             created_at: DateTime::parse_from_rfc3339(&self.created_at)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
@@ -100,6 +126,11 @@ impl BotRow {
             last_active_at: bot.last_active_at.map(|dt| dt.to_rfc3339()),
             // Manual order is owned by BotQueries::reorder; create/update never touch it.
             sort_order: None,
+            engine: Some(bot.engine.as_str().to_string()),
+            cli_config: bot
+                .cli_config
+                .as_ref()
+                .and_then(|c| serde_json::to_string(c).ok()),
         })
     }
 }
@@ -270,6 +301,52 @@ mod status_tests {
         assert_eq!(bot_status_from_db(None), BotStatus::Idle);
         assert_eq!(bot_status_from_db(Some("")), BotStatus::Idle);
         assert_eq!(bot_status_from_db(Some("EmulatingTools")), BotStatus::Idle);
+    }
+
+    fn row_with(engine: &str, cli_config: Option<&str>) -> BotRow {
+        let bot = ravenbot_core::Bot::new("Test", "cli_config test");
+        let mut row = BotRow::from_domain(&bot).expect("domain bot to row");
+        row.engine = Some(engine.to_string());
+        row.cli_config = cli_config.map(str::to_string);
+        row
+    }
+
+    #[test]
+    fn corrupt_cli_config_for_a_cli_bot_fails_loudly_instead_of_defaulting() {
+        // Previously this parsed as None and the runtime silently ran its
+        // default CLI agent. A bot the owner pointed at a specific CLI agent
+        // must instead surface the corrupt stored JSON as an error.
+        assert!(row_with("cli", Some("{not json")).to_domain().is_err());
+        assert!(row_with("cli", Some("")).to_domain().is_err());
+    }
+
+    #[test]
+    fn missing_cli_config_stays_none_and_valid_cli_config_round_trips() {
+        let missing = row_with("cli", None).to_domain().expect("null cli_config");
+        assert_eq!(missing.cli_config, None);
+
+        // Serialize via the type itself: `CliAgentKind`'s serde name is
+        // `open_code`, even though `as_str()` returns "opencode".
+        let valid_json =
+            serde_json::to_string(&ravenbot_core::CliAgentConfig::default()).expect("serialize");
+        let valid = row_with("cli", Some(&valid_json))
+            .to_domain()
+            .expect("valid cli_config");
+        assert_eq!(
+            valid.cli_config.expect("parsed cli_config").kind,
+            ravenbot_core::CliAgentKind::OpenCode
+        );
+    }
+
+    #[test]
+    fn corrupt_cli_config_on_a_native_bot_is_unused_and_stays_lenient() {
+        // The native engine never reads cli_config, so a stray corrupt value
+        // there must not make an otherwise usable bot unreadable.
+        let bot = row_with("native", Some("{not json"))
+            .to_domain()
+            .expect("native bot ignores cli_config");
+        assert_eq!(bot.engine, ravenbot_core::BotEngine::Native);
+        assert_eq!(bot.cli_config, None);
     }
 
     #[test]

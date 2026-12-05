@@ -19,7 +19,7 @@ pub enum MigrationError {
 /// else, because that is the only thing it can honestly describe: a database
 /// whose `_migrations` table tops out at 23 is at 23, whatever an earlier
 /// constant still says.
-pub const CURRENT_VERSION: i32 = 86;
+pub const CURRENT_VERSION: i32 = 87;
 
 /// SQL for each migration version
 const MIGRATIONS: &[(i32, &str)] = &[
@@ -148,6 +148,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (84, include_str!("migrations/084_task_start_grace.sql")),
     (85, include_str!("migrations/085_sidebar_sections.sql")),
     (86, include_str!("migrations/086_hosted_web_search.sql")),
+    (87, include_str!("migrations/087_cli_agents.sql")),
 ];
 
 /// Split a migration into executable statements without breaking trigger
@@ -242,6 +243,39 @@ pub async fn run(pool: &SqlitePool) -> Result<(), super::DbError> {
 #[cfg(test)]
 mod tests {
     use super::{split_sql_statements, MIGRATIONS};
+
+    /// Build a database at the real schema for `through_version` by applying
+    /// each migration's SQL directly (rather than dropping columns from the
+    /// latest schema), so a following `migrations::run` exercises the same
+    /// pending-migration path as a production upgrade from that version.
+    async fn build_db_through(pool: &sqlx::SqlitePool, through_version: i32) {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+        )
+        .execute(pool)
+        .await
+        .expect("migration ledger");
+
+        for &(version, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(version, _)| *version <= through_version)
+        {
+            for statement in split_sql_statements(sql) {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .execute(pool)
+                    .await
+                    .unwrap_or_else(|error| panic!("migration {version}: {error}"));
+            }
+            sqlx::query("INSERT INTO _migrations (version) VALUES (?)")
+                .bind(version)
+                .execute(pool)
+                .await
+                .expect("record migration");
+        }
+    }
 
     #[test]
     fn trigger_bodies_are_not_split_into_broken_statements() {
@@ -346,31 +380,9 @@ CREATE INDEX i ON t(kind);
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS _migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-        )
-        .execute(&pool)
-        .await
-        .expect("migration ledger");
-
         // Build the real v85 schema rather than dropping columns from v86, so
         // the test exercises the same pending-migration path as an upgrade.
-        for &(version, sql) in MIGRATIONS.iter().take_while(|(version, _)| *version <= 85) {
-            for statement in split_sql_statements(sql) {
-                sqlx::query(sqlx::AssertSqlSafe(statement))
-                    .execute(&pool)
-                    .await
-                    .unwrap_or_else(|error| panic!("migration {version}: {error}"));
-            }
-            sqlx::query("INSERT INTO _migrations (version) VALUES (?)")
-                .bind(version)
-                .execute(&pool)
-                .await
-                .expect("record v85 migration");
-        }
+        build_db_through(&pool, 85).await;
 
         sqlx::query("INSERT INTO bots (id, name) VALUES ('bot-1', 'Legacy bot')")
             .execute(&pool)
@@ -400,13 +412,14 @@ CREATE INDEX i ON t(kind);
         .await
         .expect("legacy task");
 
-        crate::migrations::run(&pool).await.expect("upgrade to v86");
+        crate::migrations::run(&pool)
+            .await
+            .expect("upgrade from v85 to latest");
         let version: i32 = sqlx::query_scalar("SELECT MAX(version) FROM _migrations")
             .fetch_one(&pool)
             .await
             .expect("current version");
-        assert_eq!(version, 86);
-        assert_eq!(super::CURRENT_VERSION, 86);
+        assert_eq!(version, super::CURRENT_VERSION);
 
         let run_snapshot: Option<i64> =
             sqlx::query_scalar("SELECT hosted_web_search FROM runs WHERE id = 'run-1'")
@@ -435,6 +448,45 @@ CREATE INDEX i ON t(kind);
             assert_eq!(column.1, "INTEGER");
             assert_eq!(column.2, 0, "{table}.hosted_web_search must stay nullable");
         }
+    }
+
+    #[tokio::test]
+    async fn cli_agents_migration_from_86_defaults_existing_bots_to_native() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        build_db_through(&pool, 86).await;
+
+        sqlx::query("INSERT INTO bots (id, name) VALUES ('bot-1', 'Legacy bot')")
+            .execute(&pool)
+            .await
+            .expect("legacy bot");
+
+        crate::migrations::run(&pool)
+            .await
+            .expect("upgrade from v86 to latest");
+        let version: i32 = sqlx::query_scalar("SELECT MAX(version) FROM _migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("current version");
+        assert_eq!(version, super::CURRENT_VERSION);
+        assert!(
+            super::CURRENT_VERSION >= 87,
+            "this test covers the v87 cli_agents migration"
+        );
+
+        let row: (String, Option<String>) =
+            sqlx::query_as("SELECT engine, cli_config FROM bots WHERE id = 'bot-1'")
+                .fetch_one(&pool)
+                .await
+                .expect("migrated bot");
+        assert_eq!(
+            row,
+            ("native".to_string(), None),
+            "a pre-v87 bot must stay on the native engine with no CLI config"
+        );
     }
 
     #[tokio::test]

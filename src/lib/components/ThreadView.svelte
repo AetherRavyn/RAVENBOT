@@ -2691,7 +2691,7 @@
     activity={fleetActivity.activity(bot.id)}
     animated={!prefersReducedMotion()}
     statusDot={botStatusTheme.dot}
-    engine={bot?.config?.engine ?? null}
+    engine={bot?.engine ?? null}
     paused={bot.status === "paused"}
     modelLabel={getModelDisplayName(bot)}
     modelFacts={currentModelFacts(bot)}

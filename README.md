@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Rust-edition%202021-b7410e.svg" alt="Rust edition 2021">
   <img src="https://img.shields.io/badge/Tauri-2-24c8db.svg" alt="Tauri 2">
   <img src="https://img.shields.io/badge/Svelte-5-ff3e00.svg" alt="Svelte 5">
-  <img src="https://img.shields.io/badge/locales-6-64748b.svg" alt="Six locales">
+  <img src="https://img.shields.io/badge/locales-12-64748b.svg" alt="Twelve locales">
 </p>
 
 ---
@@ -101,7 +101,9 @@ Give each agent a rank, a specialty, a model, a skill set, and its own workspace
 The create-agent dialog starts from four editable roles — **Billing & Ledger**,
 **Research Scout**, **Support Triage**, and **Release Engineer** — each with a
 real system brief, built-in tools and a first prompt that waits in the composer
-instead of sending. The lead agent (`The Raven` by default) designs offices from a one-line mission,
+instead of sending. An agent can use RavenBot's native model loop or run as an
+external CLI agent engine (**OpenCode**, **Claude Code**, **Codex CLI**, or
+**Pi**) through the normal run path. The lead agent (`The Raven` by default) designs offices from a one-line mission,
 proposes the roster, and assigns only the skills and connectors that are actually
 installed and configured on this machine. You can talk to the lead, mention a
 specialist directly, or open any agent's thread and work with it one to one.
@@ -625,6 +627,7 @@ market comparison against OpenClaw, Grok Bot, Hermes and Muse is in
 |---|---|
 | [`docs/agent-harness.md`](docs/agent-harness.md) | Tool discipline, budgets, guards, handoff, and verification |
 | [`docs/COMPUTER-USE.md`](docs/COMPUTER-USE.md) | Desktop actions, platform matrix, approvals and honest limits |
+| [`docs/CLI-AGENTS.md`](docs/CLI-AGENTS.md) | CLI agent engines (OpenCode, Claude Code, Codex, Pi): config, safety model, probe, troubleshooting |
 | [`docs/ACCOUNTS.md`](docs/ACCOUNTS.md) | Local accounts, sessions, and workspace roles |
 | [`docs/REMOTE-ACCESS.md`](docs/REMOTE-ACCESS.md) | Pairing, RBAC, and the remote listener |
 | [`docs/REMOTE-SSO.md`](docs/REMOTE-SSO.md) | OIDC single sign-on: flow, configuration, account mapping, audit, limits |

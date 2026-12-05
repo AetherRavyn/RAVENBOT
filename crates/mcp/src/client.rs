@@ -35,6 +35,50 @@ fn call_timeout() -> Duration {
 fn subscribe_timeout() -> Duration {
     timeout_from_env("RAVENBOT_MCP_SUBSCRIBE_TIMEOUT_SECS", 8)
 }
+
+/// Environment variables a child process may inherit.
+///
+/// Copied exactly from the sandbox runner's allowlist
+/// (`crates/sandbox/src/runner.rs::allowed_child_env`). The parent process
+/// holds provider API keys and other credentials in its environment; a
+/// third-party stdio MCP server (and its npx/uvx launchers) must never
+/// receive them. Anything not listed here is dropped — the server's own
+/// configured env overlay is applied on top by [`apply_isolated_env`].
+fn allowed_child_env(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "LANG"
+            | "LANGUAGE"
+            | "TERM"
+            | "TMPDIR"
+            | "TZ"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "DOCKER_HOST"
+            | "DOCKER_CONTEXT"
+            | "DOCKER_CONFIG"
+            | "XDG_RUNTIME_DIR"
+    ) || key.starts_with("LC_")
+}
+
+/// Isolate a child command's environment: clear everything inherited, then
+/// re-admit only [`allowed_child_env`] variables from the parent, then apply
+/// the configured server env `overlay` on top. Overlay values are never
+/// logged.
+fn apply_isolated_env(command: &mut Command, overlay: &HashMap<String, String>) {
+    command.env_clear();
+    for (key, value) in std::env::vars() {
+        if allowed_child_env(&key) {
+            command.env(key, value);
+        }
+    }
+    command.envs(overlay);
+}
 /// A live stdio MCP session. `kill_on_drop` guarantees the child is reaped on
 /// every early-return path, which is what previously leaked `npx`/node processes
 /// (and their RAM) whenever initialization timed out.
@@ -359,9 +403,14 @@ impl McpClient {
                 self.server_id
             ));
         }
-        let mut child = Command::new(&self.config.command)
-            .args(&self.config.args)
-            .envs(&self.env)
+        // Never inherit the full parent env: it holds provider API keys that
+        // must not leak to a third-party MCP server. Clear, re-admit only
+        // the sandbox allowlist, then layer this server's configured env
+        // (`self.env`, populated from its `env_keys`/stored values) on top.
+        let mut command = Command::new(&self.config.command);
+        command.args(&self.config.args);
+        apply_isolated_env(&mut command, &self.env);
+        let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1029,20 +1078,25 @@ impl McpClient {
     async fn test_builtin(&self) -> Result<crate::servers::McpTestResult, String> {
         let start = std::time::Instant::now();
         let (success, message) = match self.server_id.as_str() {
-            "duckdb" => match Command::new("duckdb").arg("-version").output().await {
-                Ok(o) if o.status.success() => (
-                    true,
-                    format!(
-                        "Built-in DuckDB ready: {}",
-                        String::from_utf8_lossy(&o.stdout).trim()
+            "duckdb" => {
+                let mut command = Command::new("duckdb");
+                command.arg("-version");
+                apply_isolated_env(&mut command, &HashMap::new());
+                match command.output().await {
+                    Ok(o) if o.status.success() => (
+                        true,
+                        format!(
+                            "Built-in DuckDB ready: {}",
+                            String::from_utf8_lossy(&o.stdout).trim()
+                        ),
                     ),
-                ),
-                _ => (
-                    false,
-                    "Built-in DuckDB needs the `duckdb` CLI on PATH (https://duckdb.org/docs/installation)."
-                        .to_string(),
-                ),
-            },
+                    _ => (
+                        false,
+                        "Built-in DuckDB needs the `duckdb` CLI on PATH (https://duckdb.org/docs/installation)."
+                            .to_string(),
+                    ),
+                }
+            }
             _ => (
                 true,
                 format!("Built-in server '{}' runs in-process.", self.server_id),
@@ -1106,18 +1160,15 @@ async fn duckdb_call(tool_name: &str, args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .ok_or("duckdb: 'sql' argument is required")?;
 
-    let output = Command::new("duckdb")
-        .arg("-json")
-        .arg("-c")
-        .arg(sql)
-        .output()
-        .await
-        .map_err(|e| {
-            format!(
-                "duckdb CLI not available ({}). Install DuckDB or use the 'sqlite' connector instead.",
-                e
-            )
-        })?;
+    let mut command = Command::new("duckdb");
+    command.arg("-json").arg("-c").arg(sql);
+    apply_isolated_env(&mut command, &HashMap::new());
+    let output = command.output().await.map_err(|e| {
+        format!(
+            "duckdb CLI not available ({}). Install DuckDB or use the 'sqlite' connector instead.",
+            e
+        )
+    })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1284,6 +1335,95 @@ mod tests {
             .await
             .expect_err("builtin has no notifications");
         assert!(error.contains("does not emit"), "{error}");
+    }
+
+    #[test]
+    fn child_env_allowlist_copies_the_sandbox_list() {
+        for allowed in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "LANG",
+            "LANGUAGE",
+            "TERM",
+            "TMPDIR",
+            "TZ",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "XDG_RUNTIME_DIR",
+            "LC_ALL",
+            "LC_CTYPE",
+        ] {
+            assert!(
+                super::allowed_child_env(allowed),
+                "{allowed} must be allowed"
+            );
+        }
+        for denied in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "RAVENBOT_MCP_TEST_SECRET_LEAK",
+            // The sandbox list copied above has no bare `XDG_*` wildcard.
+            "XDG_CONFIG_HOME",
+        ] {
+            assert!(
+                !super::allowed_child_env(denied),
+                "{denied} must not be inherited"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stdio_server_does_not_inherit_parent_secrets_but_gets_its_overlay() {
+        use tokio::io::AsyncBufReadExt;
+        std::env::set_var("RAVENBOT_MCP_TEST_SECRET_LEAK", "do-not-leak");
+        std::env::set_var("LC_MCP_TEST_MARKER", "lc-value");
+        let script = r#"printf 'SECRET=%s\nLC=%s\nOVERLAY=%s\n' "$RAVENBOT_MCP_TEST_SECRET_LEAK" "$LC_MCP_TEST_MARKER" "$MCP_TEST_OVERLAY""#;
+        let mut config = cfg("git");
+        config.id = "env_isolation_test".to_string();
+        config.command = "sh".to_string();
+        config.args = vec!["-c".to_string(), script.to_string()];
+        let mut overlay = HashMap::new();
+        overlay.insert("MCP_TEST_OVERLAY".to_string(), "overlay-value".to_string());
+        let client = McpClient::with_env(config, overlay);
+        let spawned = client.spawn_stdio().await;
+        std::env::remove_var("RAVENBOT_MCP_TEST_SECRET_LEAK");
+        std::env::remove_var("LC_MCP_TEST_MARKER");
+        let mut session = spawned.expect("spawn env-printing child");
+        let mut output = String::new();
+        loop {
+            let read = session
+                .reader
+                .read_line(&mut output)
+                .await
+                .expect("read child env output");
+            if read == 0 {
+                break;
+            }
+        }
+        let _ = session.child.kill().await;
+        assert!(
+            !output.contains("do-not-leak"),
+            "parent secret leaked to the stdio child: {output}"
+        );
+        assert!(
+            output.contains("SECRET=\n"),
+            "secret slot not empty: {output}"
+        );
+        assert!(
+            output.contains("LC=lc-value"),
+            "allowlisted LC_* var not inherited: {output}"
+        );
+        assert!(
+            output.contains("OVERLAY=overlay-value"),
+            "configured env overlay not applied: {output}"
+        );
     }
 
     #[tokio::test]

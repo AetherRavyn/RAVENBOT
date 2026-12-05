@@ -5172,6 +5172,8 @@ async fn create_bot(
     specialty: Option<String>,
     prompt: Option<String>,
     skills: Option<Vec<String>>,
+    engine: Option<String>,
+    cli_config: Option<ravenbot_core::CliAgentConfig>,
 ) -> Result<Bot, String> {
     let mut bot = Bot::new(name, description);
     if let Some(url) = avatar_url {
@@ -5204,6 +5206,15 @@ async fn create_bot(
     let (default_provider, default_model) = resolve_default_model(state.db.pool()).await;
     bot.config.model_provider = default_provider;
     bot.config.model_id = default_model;
+    if let Some(engine) = engine {
+        bot.engine = ravenbot_core::BotEngine::parse(&engine);
+    }
+    if let Some(cli) = cli_config {
+        bot.cli_config = Some(cli);
+        if bot.engine == ravenbot_core::BotEngine::Native {
+            bot.engine = ravenbot_core::BotEngine::Cli;
+        }
+    }
 
     ravenbot_db::queries::BotQueries::insert(state.db.pool(), &bot)
         .await
@@ -5445,18 +5456,46 @@ async fn create_default_agent(
     Ok(bot)
 }
 
+/// Blank CLI-agent env values for non-owners, keeping the keys.
+///
+/// `cli_config.env` is stored in plaintext in the database and returned in
+/// full to every role that can read a bot (including viewers), so a shared
+/// workspace member could otherwise read another member's CLI credentials
+/// over IPC. Owners keep the real values; everyone else sees which variable
+/// names are configured but not their values. This is an interim mitigation
+/// pending proper secret storage: bot create/update are owner-only, so a
+/// blanked value cannot round-trip back and overwrite the stored one.
+fn strip_cli_config_env_secrets(role: &str, bots: &mut [Bot]) {
+    if role == "owner" {
+        return;
+    }
+    for bot in bots {
+        if let Some(cli_config) = bot.cli_config.as_mut() {
+            for value in cli_config.env.values_mut() {
+                value.clear();
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn list_bots(state: State<'_, AppState>) -> Result<Vec<Bot>, String> {
-    ravenbot_db::queries::BotQueries::list(state.db.pool())
+    let mut bots = ravenbot_db::queries::BotQueries::list(state.db.pool())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    strip_cli_config_env_secrets(&state.role, &mut bots);
+    Ok(bots)
 }
 
 #[tauri::command]
 async fn get_bot(state: State<'_, AppState>, bot_id: Uuid) -> Result<Option<Bot>, String> {
-    ravenbot_db::queries::BotQueries::get(state.db.pool(), bot_id)
+    let mut bot = ravenbot_db::queries::BotQueries::get(state.db.pool(), bot_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(bot) = bot.as_mut() {
+        strip_cli_config_env_secrets(&state.role, std::slice::from_mut(bot));
+    }
+    Ok(bot)
 }
 
 /// List audit-log entries across every bot, newest first.
@@ -7132,6 +7171,25 @@ pub(crate) async fn execute_routine_instruction_with_context(
 
 // ---- Sync (signed bundle export/import) commands ----
 
+/// Blank CLI-agent env values in an exported bundle for non-owners.
+///
+/// Export signing happens inside `ravenbot_sync` over the serialized bot, so
+/// redacting after the fact would leave a signature that no longer matches
+/// and every import would reject the bundle as tampered. Dropping the
+/// signature/pubkey instead yields an honestly unsigned bundle (which import
+/// already accepts with a warning) carrying no env secrets. Owners keep the
+/// signed bundle with its env values intact; note export is owner-only at
+/// the IPC access gate today, so this is defence in depth for the command
+/// itself rather than the primary control.
+fn redact_exported_bundle_cli_env(role: &str, bundle: &mut ravenbot_core::BotBundle) {
+    if role == "owner" {
+        return;
+    }
+    strip_cli_config_env_secrets(role, std::slice::from_mut(&mut bundle.bot));
+    bundle.signature = None;
+    bundle.pubkey = None;
+}
+
 #[tauri::command]
 async fn export_bot_bundle(
     state: State<'_, AppState>,
@@ -7139,9 +7197,11 @@ async fn export_bot_bundle(
     include_memory: Option<bool>,
 ) -> Result<ravenbot_core::BotBundle, String> {
     let manager = ravenbot_sync::bundle::BundleManager::open(state.db.pool().clone()).await?;
-    manager
+    let mut bundle = manager
         .export_bot(bot_id, include_memory.unwrap_or(true))
-        .await
+        .await?;
+    redact_exported_bundle_cli_env(&state.role, &mut bundle);
+    Ok(bundle)
 }
 
 /// Edit a user message and resend: deletes this turn and everything after it,
@@ -9660,7 +9720,102 @@ async fn get_provider_base_url(
     Ok(manager.get_base_url(&p).unwrap_or_default().to_string())
 }
 
-/// Probe Ollama endpoint for installed models
+/// Probe a CLI agent executable by running it with `--version`.
+///
+/// Bounded probe: 5s timeout (the child is killed on drop), a cleared
+/// environment with only a safe allowlist inherited, and captured output
+/// truncated to 8 KiB per stream so a misbehaving binary cannot hang the
+/// command or flood the IPC response. Access is owner/operator only via
+/// `OPERATOR_EXTRA` in `access.rs`, like `probe_ollama` next below.
+#[tauri::command]
+async fn probe_cli_agent(
+    kind: String,
+    command: Option<String>,
+) -> Result<serde_json::Value, String> {
+    const PROBE_TIMEOUT_SECS: u64 = 5;
+    const MAX_CAPTURED_BYTES: usize = 8 * 1024;
+    fn truncate_captured(text: &str, max_bytes: usize) -> String {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
+    }
+
+    let kind = ravenbot_core::CliAgentKind::parse(&kind);
+    let program = command
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| kind.default_command().to_string());
+    let version_args: Vec<&str> = match kind {
+        ravenbot_core::CliAgentKind::OpenCode => vec!["--version"],
+        ravenbot_core::CliAgentKind::ClaudeCode => vec!["--version"],
+        ravenbot_core::CliAgentKind::Codex => vec!["--version"],
+        ravenbot_core::CliAgentKind::Pi => vec!["--version"],
+        ravenbot_core::CliAgentKind::GrokBuild => vec!["--version"],
+        ravenbot_core::CliAgentKind::Custom => vec!["--version"],
+    };
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&version_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    for key in ["PATH", "HOME", "USER", "LANG", "TERM"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                cmd.env(key, value);
+            }
+        }
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start '{}': {}", program, e))?;
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(output) => output.map_err(|e| format!("Failed to run '{}': {}", program, e))?,
+        Err(_) => {
+            // Dropping the `wait_with_output` future drops the child, and
+            // `kill_on_drop(true)` above terminates it.
+            return Ok(serde_json::json!({
+                "ok": false,
+                "kind": kind.as_str(),
+                "program": program,
+                "version": "",
+                "stdout": "",
+                "stderr": format!("Timed out after {PROBE_TIMEOUT_SECS}s"),
+                "exit_code": serde_json::Value::Null,
+            }));
+        }
+    };
+    let stdout = truncate_captured(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        MAX_CAPTURED_BYTES,
+    );
+    let stderr = truncate_captured(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        MAX_CAPTURED_BYTES,
+    );
+    let text = if !stdout.is_empty() {
+        stdout.clone()
+    } else {
+        stderr.clone()
+    };
+    Ok(serde_json::json!({
+        "ok": output.status.success(),
+        "kind": kind.as_str(),
+        "program": program,
+        "version": text.lines().next().unwrap_or_default(),
+        "stdout": stdout,
+        "stderr": stderr,
+        "exit_code": output.status.code(),
+    }))
+}
+
 #[tauri::command]
 async fn probe_ollama(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let url = get_ollama_url(state.clone()).await?;
@@ -26269,6 +26424,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         test_custom_provider,
         set_provider_base_url,
         get_provider_base_url,
+        probe_cli_agent,
         probe_ollama,
         get_default_model,
         set_default_model,
@@ -31572,6 +31728,70 @@ mod hosted_search_policy_tests {
             Ok(false)
         );
         assert_eq!(duplicated_hosted_search_default("owner", true), Ok(true));
+    }
+}
+
+#[cfg(test)]
+mod cli_config_env_secrecy_tests {
+    use super::*;
+
+    fn bot_with_cli_env() -> Bot {
+        let mut bot = ravenbot_core::Bot::new("CLI bot", "env secrecy test");
+        bot.engine = ravenbot_core::BotEngine::Cli;
+        let mut cli_config = ravenbot_core::CliAgentConfig::default();
+        cli_config
+            .env
+            .insert("API_TOKEN".to_string(), "secret-token".to_string());
+        cli_config
+            .env
+            .insert("REGION".to_string(), "eu-west-1".to_string());
+        bot.cli_config = Some(cli_config);
+        bot
+    }
+
+    #[test]
+    fn non_owners_see_env_keys_but_not_values_and_owners_see_both() {
+        let mut bots = vec![bot_with_cli_env()];
+        strip_cli_config_env_secrets("viewer", &mut bots);
+        let env = &bots[0].cli_config.as_ref().expect("cli config").env;
+        assert_eq!(env.len(), 2, "keys are kept so the UI can show what is set");
+        assert!(env.values().all(|value| value.is_empty()));
+
+        let mut bots = vec![bot_with_cli_env()];
+        strip_cli_config_env_secrets("operator", &mut bots);
+        let env = &bots[0].cli_config.as_ref().expect("cli config").env;
+        assert!(env.values().all(|value| value.is_empty()));
+
+        let mut bots = vec![bot_with_cli_env()];
+        strip_cli_config_env_secrets("owner", &mut bots);
+        let env = &bots[0].cli_config.as_ref().expect("cli config").env;
+        assert_eq!(
+            env.get("API_TOKEN").map(String::as_str),
+            Some("secret-token")
+        );
+    }
+
+    #[test]
+    fn redacted_bundle_export_drops_the_now_stale_signature() {
+        let mut bundle = ravenbot_core::BotBundle::new(bot_with_cli_env());
+        bundle.signature = Some("sig".to_string());
+        bundle.pubkey = Some("pubkey".to_string());
+        redact_exported_bundle_cli_env("operator", &mut bundle);
+        let env = &bundle.bot.cli_config.as_ref().expect("cli config").env;
+        assert!(env.values().all(|value| value.is_empty()));
+        assert_eq!(bundle.signature, None);
+        assert_eq!(bundle.pubkey, None);
+
+        let mut bundle = ravenbot_core::BotBundle::new(bot_with_cli_env());
+        bundle.signature = Some("sig".to_string());
+        bundle.pubkey = Some("pubkey".to_string());
+        redact_exported_bundle_cli_env("owner", &mut bundle);
+        let env = &bundle.bot.cli_config.as_ref().expect("cli config").env;
+        assert_eq!(
+            env.get("API_TOKEN").map(String::as_str),
+            Some("secret-token")
+        );
+        assert_eq!(bundle.signature.as_deref(), Some("sig"));
     }
 }
 

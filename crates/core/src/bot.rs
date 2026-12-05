@@ -40,6 +40,146 @@ pub enum SandboxTier {
     Host,
 }
 
+/// How a bot executes work.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BotEngine {
+    /// RAVENBOT's native LLM + tool runtime.
+    #[default]
+    Native,
+    /// An external CLI coding agent (OpenCode, Claude Code, Codex, Pi, Grok Build, etc.).
+    Cli,
+}
+
+impl BotEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Cli => "cli",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cli" | "external" | "external_cli" => Self::Cli,
+            _ => Self::Native,
+        }
+    }
+}
+
+/// Supported CLI agent adapter ids.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CliAgentKind {
+    #[serde(rename = "opencode", alias = "open_code")]
+    OpenCode,
+    ClaudeCode,
+    Codex,
+    Pi,
+    #[serde(rename = "grok_build", alias = "grok")]
+    GrokBuild,
+    Custom,
+}
+
+impl CliAgentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::GrokBuild => "grok_build",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "opencode" | "open_code" | "open-code" => Self::OpenCode,
+            "claude" | "claude_code" | "claude-code" | "claudecode" => Self::ClaudeCode,
+            "codex" | "codex_cli" | "codex-cli" => Self::Codex,
+            "pi" | "pi_agent" | "pi-agent" => Self::Pi,
+            "grok" | "grok_build" | "grok-build" => Self::GrokBuild,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::OpenCode => "OpenCode",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex CLI",
+            Self::Pi => "Pi",
+            Self::GrokBuild => "Grok Build",
+            Self::Custom => "Custom CLI",
+        }
+    }
+
+    pub fn default_command(&self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::GrokBuild => "grok",
+            Self::Custom => "",
+        }
+    }
+}
+
+/// Configuration for an external CLI-backed agent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CliAgentConfig {
+    pub kind: CliAgentKind,
+    /// Executable name/path. Empty means adapter default.
+    #[serde(default)]
+    pub command: String,
+    /// Extra args inserted before adapter-managed args.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional working directory override; normally the run/project workspace is used.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// Environment variables to pass (names only allowed by policy; values stored as provided).
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Timeout in seconds for a single CLI invocation.
+    #[serde(default = "default_cli_timeout_secs")]
+    pub timeout_secs: u64,
+    /// If true, allow running without sandbox isolation (owner opt-in only).
+    #[serde(default)]
+    pub trusted_host: bool,
+}
+
+fn default_cli_timeout_secs() -> u64 {
+    300
+}
+
+impl Default for CliAgentConfig {
+    fn default() -> Self {
+        Self {
+            kind: CliAgentKind::OpenCode,
+            command: String::new(),
+            args: Vec::new(),
+            working_dir: None,
+            env: std::collections::BTreeMap::new(),
+            timeout_secs: default_cli_timeout_secs(),
+            trusted_host: false,
+        }
+    }
+}
+
+impl CliAgentConfig {
+    pub fn resolved_command(&self) -> String {
+        let cmd = self.command.trim();
+        if cmd.is_empty() {
+            self.kind.default_command().to_string()
+        } else {
+            cmd.to_string()
+        }
+    }
+}
+
 /// Permission that a bot skill can request
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Permission {
@@ -168,6 +308,12 @@ pub struct Bot {
     /// Approval mode: ask (default) / auto / full
     #[serde(default)]
     pub approval_mode: ApprovalMode,
+    /// Execution engine (native LLM or external CLI agent).
+    #[serde(default)]
+    pub engine: BotEngine,
+    /// CLI agent configuration when engine is `cli`.
+    #[serde(default)]
+    pub cli_config: Option<CliAgentConfig>,
     /// Created timestamp
     pub created_at: DateTime<Utc>,
     /// Last updated timestamp
@@ -199,6 +345,8 @@ impl Bot {
             delegate_to: Vec::new(),
             skills: Vec::new(),
             approval_mode: ApprovalMode::default(),
+            engine: BotEngine::Native,
+            cli_config: None,
             created_at: now,
             updated_at: now,
             last_active_at: None,

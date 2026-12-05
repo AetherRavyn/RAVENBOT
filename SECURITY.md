@@ -25,11 +25,13 @@ This section describes the code in this repository, not the roadmap.
   Manager, or the Linux Secret Service. The database stores only a keychain
   marker. Legacy plaintext rows are migrated on their first read.
 - If the platform keychain is unavailable (for example a headless Linux host
-  without a Secret Service), the value stays in the local SQLite database as a
-  fallback. The database and data directory are owner-only (`0600`/`0700`) on
-  Unix. `RAVENBOT_DISABLE_KEYCHAIN=1` forces this fallback.
-- The same keychain path has an owner-only SQLite fallback when the platform
-  store is unavailable.
+  without a Secret Service), or `RAVENBOT_DISABLE_KEYCHAIN=1` forces it, the
+  value is sealed with XChaCha20-Poly1305 under `config/sealed-secrets` and
+  the database keeps only the marker. The sealed key and entries are
+  owner-only (`0600`, directory `0700`) on Unix. A copied database alone does
+  not reveal sealed secrets; a process that can read the config directory
+  (including the sealed key) can decrypt them, which is the boundary the OS
+  keychain exists to improve on.
 - Routine webhook bearer tokens use the same keychain path. SQLite stores only
   a SHA-256 hash for routing incoming requests, so the token itself is never a
   query key in the database. Legacy tokens are migrated and hashed before the
@@ -39,8 +41,9 @@ This section describes the code in this repository, not the roadmap.
   existing value.
 - Custom-provider `headers_json` is not returned to the renderer.
 - Vault items keep their metadata in SQLite and their secret JSON in the OS
-  keychain when available. List responses never include secrets; reveal is an
-  explicit user action.
+  keychain when available, otherwise in the sealed vault above (marker only
+  in SQLite). List responses never include secrets; reveal is an explicit
+  user action.
 - An agent can ask for a login with `ask_user kind: "vault"`. The user chooses
   an item on the card, and the password is written directly into the current
   browser page. The model receives only the item name, origin and fill result.
@@ -52,8 +55,9 @@ This section describes the code in this repository, not the roadmap.
   than overwritten. Files are capped at 8 MB and 2,000 entries; encrypted
   Bitwarden JSON and 1Password 1PUX archives are refused with guidance.
 - **Not yet implemented:** SQLCipher encryption and keychain-backed search over
-  vault items. Any process running as the user can still read fallback rows when
-  no keychain is available; treat `~/RAVENBOT/ravenbot.db` as sensitive.
+  vault items. When no keychain is available, a process that can read both
+  the database and `config/sealed-secrets` can still recover secrets; treat
+  `~/RAVENBOT` (including that directory) as sensitive.
 
 ### Sandboxing
 
@@ -162,22 +166,25 @@ This section describes the code in this repository, not the roadmap.
 
 ### Native Telegram
 
-- The bot token is stored through the OS keychain path with the owner-only
-  database fallback. It is never returned to the renderer or written to logs.
+- The bot token is stored through the OS keychain path with the sealed-vault
+  fallback. It is never returned to the renderer or written to logs.
 - Pairing requires a one-time six-digit code generated from the desktop or CLI.
   Only paired chat ids can start runs; `/unlink` removes the link.
 - The connector uses long polling, so no public webhook port is opened. The
   request URL contains the bot token, so request errors are logged without it.
 - Inbound text is untrusted input. It goes through the normal capability,
   network, approval and budget gates.
-- High-risk tools still park under Review. The chat is told to use RAVENBOT or
-  the paired remote page to decide; the chat itself cannot approve.
+- High-risk tools still park under Review. The paired chat can decide from
+  that thread — via approval-card buttons or text (`approve`/`deny`,
+  optionally with the request id) — for a request belonging to its thread.
+  The audit records the source as `chat` without the individual sender, so
+  keep paired chats to people trusted to approve.
 
 ### Native Slack
 
 - Both Slack tokens (app-level and bot) are stored through the OS keychain path
-  with the owner-only database fallback. They are never returned to the
-  renderer or written to logs.
+  with the sealed-vault fallback. They are never returned to the renderer or
+  written to logs.
 - Socket Mode means no public request URL and no inbound port. The app-level
   token is only used for `apps.connections.open`; the bot token is used for
   `chat.postMessage`.
@@ -187,13 +194,15 @@ This section describes the code in this repository, not the roadmap.
   events are claimed once by channel and timestamp.
 - Inbound text is untrusted input. It goes through the normal capability,
   network, approval and budget gates.
-- High-risk tools still park under Review. Slack cannot approve them; the reply
-  points to RAVENBOT or the paired remote page.
+- High-risk tools still park under Review. The paired Slack conversation can
+  decide via approval-card buttons or text (`approve`/`deny`) for a request
+  belonging to its thread; the audit records the source as `chat` without
+  the individual sender.
 
 ### Native Discord
 
-- The bot token is stored through the OS keychain path with the owner-only
-  database fallback. It is never returned to the renderer or written to logs.
+- The bot token is stored through the OS keychain path with the sealed-vault
+  fallback. It is never returned to the renderer or written to logs.
 - The gateway connection is outbound. No public interactions endpoint, signing
   secret or inbound port is opened.
 - A one-time six-digit code pairs a conversation. Only paired conversations can
@@ -204,14 +213,16 @@ This section describes the code in this repository, not the roadmap.
   or arbitrary users.
 - Inbound text is untrusted input. It goes through the normal capability,
   network, approval and budget gates.
-- High-risk tools still park under Review. Discord cannot approve them; the
-  reply points to RAVENBOT or the paired remote page.
+- High-risk tools still park under Review. The paired Discord conversation
+  can decide via approval-card buttons or text (`approve`/`deny`) for a
+  request belonging to its thread; the audit records the source as `chat`
+  without the individual sender.
 
 ### Native WhatsApp
 
 - The access token, app secret and verify token are stored through the OS
-  keychain path with the owner-only database fallback. They are never returned
-  to the renderer or written to logs.
+  keychain path with the sealed-vault fallback. They are never returned to
+  the renderer or written to logs.
 - Every POST is verified with HMAC-SHA256 over the raw body using
   `X-Hub-Signature-256`, with a constant-time comparison. The GET challenge is
   checked against the verify token.
@@ -221,14 +232,16 @@ This section describes the code in this repository, not the roadmap.
   by number and Meta message id.
 - Inbound text is untrusted input. It goes through the normal capability,
   network, approval and budget gates.
-- High-risk tools still park under Review. WhatsApp cannot approve them; the
-  reply points to RAVENBOT or the paired remote page.
+- High-risk tools still park under Review. The paired WhatsApp number can
+  decide via the approval card or text (`approve`/`deny`) for a request
+  belonging to its thread; the audit records the source as `chat` without
+  the individual sender.
 - The Cloud API 24-hour customer-service window limits proactive messages.
 
 ### Native Microsoft Teams
 
-- The app password is stored through the OS keychain path with the owner-only
-  database fallback. It is never returned to the renderer or written to logs.
+- The app password is stored through the OS keychain path with the sealed-vault
+  fallback. It is never returned to the renderer or written to logs.
 - Every Bot Framework activity is authenticated before routing:
   - RS256 signature against the published Bot Framework OpenID keys
   - issuer `https://api.botframework.com`
@@ -264,8 +277,11 @@ This section describes the code in this repository, not the roadmap.
   name and role.
 - The mobile page has no third-party scripts, uses a strict same-origin CSP, and
   renders user data with `textContent`.
-- **Limitation:** the listener is HTTP. LAN mode is cleartext and should be used
-  only on a trusted network or behind a private tunnel.
+- **Limitation:** TLS is opt-in. With HTTPS (generated self-signed
+  certificate) enabled, traffic is encrypted but the certificate is not
+  publicly trusted (see Network above). With TLS off, LAN mode is cleartext
+  and should be used only on a trusted network or behind a private tunnel or
+  TLS-terminating reverse proxy.
 
 ### Command execution
 
@@ -327,7 +343,7 @@ This section describes the code in this repository, not the roadmap.
   version. A trigger is acknowledged but lost if the desktop UI is not running.
 - Email attention alerts are opt-in and SMTP-only. A remote host must use
   STARTTLS; plaintext SMTP is refused unless the host is loopback. The password
-  is stored in the OS keychain when available (owner-only database fallback) and
+  is stored in the OS keychain when available (sealed-vault fallback) and
   is never returned to the renderer. The recipient and sender are parsed as
   addresses, the subject is fixed per event kind, and office/agent names are
   sanitized before they enter the plain-text body. Email bodies contain only the
@@ -363,8 +379,8 @@ This section describes the code in this repository, not the roadmap.
   OpenAI-compatible endpoints are explicit opt-in. The endpoint is tested before
   it is applied; a remote endpoint must use HTTPS (loopback may use HTTP),
   credentials in the URL are rejected, redirects are disabled, and responses are
-  capped at 16 MB. The embedding API key is keychain-backed with the owner-only
-  database fallback and is never returned to the renderer. Applying a backend
+  capped at 16 MB. The embedding API key is keychain-backed with the sealed-vault
+  fallback and is never returned to the renderer. Applying a backend
   stages new vectors in a connection-local temporary table and swaps them in one
   transaction, so a provider failure does not leave a half-reindexed store. A
   memory-index lock makes writes wait for that swap, so a fact written
@@ -378,7 +394,7 @@ This section describes the code in this repository, not the roadmap.
   memory text. Embedding vectors are an internal retrieval detail and are not
   returned over IPC.
 - Remote attention webhooks are opt-in and HTTPS-only. The URL is stored in the
-  OS keychain when available (owner-only SQLite fallback otherwise) and is never
+  OS keychain when available (sealed vault otherwise) and is never
   returned to the renderer; settings show only the host. Requests refuse
   redirects and have a 10-second timeout. Payloads contain the event kind,
   state, office/agent names, and fixed generic text only — never prompts,
@@ -410,12 +426,15 @@ This section describes the code in this repository, not the roadmap.
 ### Releases and supply chain
 
 - `Cargo.lock` and `package-lock.json` are committed.
-- CI runs `cargo test --workspace`, the frontend typecheck/tests, `cargo-audit`
-  (advisory, non-blocking) and `cargo-deny`.
+- CI runs `cargo test --workspace`, the frontend typecheck/tests, and
+  `cargo-deny` (the security-audit job; the same RustSec data as cargo-audit,
+  plus licences, duplicate bans and source pinning).
 - **Not yet implemented:** signed installers (macOS notarization, Windows
-  Authenticode, GPG checksums), a configured Tauri updater, a generated SBOM,
-  Dependabot, and reproducible-build attestation. The release workflow currently
-  produces unsigned artifacts.
+  Authenticode, GPG checksums), a configured Tauri updater, Dependabot, and
+  reproducible-build attestation. The release workflow currently produces
+  unsigned artifacts. A CycloneDX SBOM is generated from the Cargo and npm
+  lockfiles by `scripts/generate-sbom.py` and uploaded to each release by
+  the release workflow's SBOM job.
 - MCP launchers use `npx -y` without pinned versions, and skill/plugin catalogs
   are fetched live. Treat installed connectors and community skills as
   third-party code.

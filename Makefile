@@ -1,4 +1,4 @@
-.PHONY: dev build test audit deny sbom release clean
+.PHONY: dev build test audit deny sbom lint format release clean security help
 
 # Development
 dev:
@@ -24,24 +24,33 @@ deny:
 	cargo deny check
 
 # Generate SBOM
+# Repo generator (CycloneDX from Cargo.lock + package-lock.json): the same
+# command as the `sbom` script in package.json and the release workflow.
 sbom:
-	cargo install cargo-cyclonedx
-	cargo cyclonedx --format json --output-dir sbom
+	python3 scripts/generate-sbom.py sbom.cdx.json
 
 # Lint
+# Mirrors CI (.github/workflows/ci.yml): clippy is report-only there because
+# the workspace carries a known clippy baseline, so this deliberately does
+# NOT pass `-D warnings` yet. Tighten both together to `-D warnings` once
+# the baseline is at zero (see the Clippy step in ci.yml).
 lint:
-	cargo clippy --all -- -D warnings
+	cargo clippy --workspace --all-targets
 	npm run check
 
 # Format
+# Rust only for now: package.json defines no `format` script and the repo
+# has no frontend formatter configured (no prettier/biome/eslint dependency
+# or config, and no formatter binary in node_modules/.bin), so there is no
+# frontend formatter to invoke. Add one here if a frontend formatter is
+# ever adopted.
 format:
 	cargo fmt --all
-	npm run format
 
 # Clean
 clean:
 	cargo clean
-	rm -rf sbom/
+	rm -rf sbom/ sbom.cdx.json
 
 # Full security check
 security: audit deny

@@ -46,6 +46,33 @@ fn query_value(value: &Value) -> String {
     }
 }
 
+/// Percent-encode one path-template substitution as a single path
+/// segment. Only unreserved characters pass through, so `/`, `\`, `?`,
+/// `#`, `%`, and whitespace in a model-supplied value cannot split the
+/// segment, start a query or fragment, or smuggle an encoded separator
+/// past the URL parser.
+fn encode_path_param(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Whether a path segment is a dot segment under WHATWG URL parsing,
+/// including its percent-encoded spellings. Encoding alone cannot keep a
+/// bare `.`/`..` segment in place — the URL parser normalises it away —
+/// so such a segment is refused instead.
+fn is_dot_segment(segment: &str) -> bool {
+    [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+        .iter()
+        .any(|dot| segment.eq_ignore_ascii_case(dot))
+}
+
 fn send_body(
     request: reqwest::RequestBuilder,
     body: &Value,
@@ -89,15 +116,23 @@ impl Skill for OpenApiSkill {
         "1.0.0"
     }
     fn required_permissions(&self) -> Vec<Permission> {
-        vec![Permission::Network {
-            domains: vec!["*".to_string()],
-        }]
+        // The endpoint host is fixed by the imported spec, not chosen by
+        // the model, so declare exactly that host rather than "*".
+        // An unparseable server base declares no domain; `execute`
+        // still fails closed when it checks the real URL.
+        let domains = reqwest::Url::parse(self.server_base.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .filter(|host| !host.is_empty() && !host.contains(['{', '}', '%']))
+            .into_iter()
+            .collect();
+        vec![Permission::Network { domains }]
     }
     fn input_schema(&self) -> Value {
         self.input_schema.clone()
     }
 
-    async fn execute(&self, _ctx: &SkillContext, args: Value) -> Result<SkillResult, SkillError> {
+    async fn execute(&self, ctx: &SkillContext, args: Value) -> Result<SkillResult, SkillError> {
         if self.server_base.trim().is_empty() {
             return Ok(SkillResult::failure(format!(
                 "{} has no server URL. Re-import its OpenAPI spec with a valid servers[0].url.",
@@ -105,25 +140,34 @@ impl Skill for OpenApiSkill {
             )));
         }
 
-        // Real OpenAPI call: substitute path params, send query/body.
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .user_agent(concat!("RAVENBOT/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| SkillError::Execution(e.to_string()))?;
-
-        // Path-param substitution: {id} → args.id. Remember which keys were
-        // consumed so they are not repeated in the query string or JSON body.
+        // Path-param substitution: {id} → args.id. Values are
+        // percent-encoded as single segments so `/`, `..`, `?`, or `#`
+        // in a value cannot escape the endpoint path. Remember which
+        // keys were consumed so they are not repeated in the query
+        // string or JSON body.
         let mut path = self.path_template.clone();
         let mut path_args = std::collections::HashSet::new();
         if let Value::Object(map) = &args {
             for (k, v) in map {
                 let placeholder = format!("{{{}}}", k);
                 if path.contains(&placeholder) {
-                    path = path.replace(&placeholder, v.as_str().unwrap_or(&v.to_string()));
+                    let raw = match v.as_str() {
+                        Some(text) => text.to_string(),
+                        None => v.to_string(),
+                    };
+                    path = path.replace(&placeholder, &encode_path_param(&raw));
                     path_args.insert(k.clone());
                 }
             }
+        }
+        // A bare `.`/`..` segment (or its %2e spelling) would be
+        // normalised away by URL parsing and escape the endpoint, so
+        // refuse it before the URL is ever parsed.
+        if path.split('/').any(is_dot_segment) {
+            return Err(SkillError::InvalidArguments(format!(
+                "{} path parameter resolves to a '.' or '..' segment; refusing to change the endpoint path.",
+                self.id
+            )));
         }
         let url = format!("{}{}", self.server_base, path);
         let is_get = self.method.eq_ignore_ascii_case("GET");
@@ -144,23 +188,32 @@ impl Skill for OpenApiSkill {
             }
         }
         let body = Value::Object(body_fields);
-        let url = match reqwest::Url::parse(&url) {
-            Ok(mut endpoint) => {
-                for (key, value) in &query_pairs {
-                    endpoint.query_pairs_mut().append_pair(key, value);
-                }
-                endpoint.to_string()
-            }
-            Err(_) => url,
-        };
+        let mut endpoint = reqwest::Url::parse(&url).map_err(|error| {
+            SkillError::InvalidArguments(format!("Invalid URL for {}: {error}", self.id))
+        })?;
+        for (key, value) in &query_pairs {
+            endpoint.query_pairs_mut().append_pair(key, value);
+        }
+        // Same gate as the built-in HTTP skills: validate the final URL
+        // and check it against this agent's network grant (including the
+        // private-network policy) before any connection is made.
+        let url = ctx
+            .ensure_network_allowed(endpoint.as_str())
+            .map_err(SkillError::InvalidArguments)?;
+        // Pin DNS to the validated address and validate every redirect
+        // target the same way, instead of a plain reqwest client that
+        // would happily follow a redirect to a metadata address.
+        let (client, url) = ravenbot_skills::http::pinned_client(url.as_str())
+            .await
+            .map_err(SkillError::Network)?;
 
         let mut req = match self.method.to_uppercase().as_str() {
-            "GET" => client.get(&url),
-            "POST" => send_body(client.post(&url), &body, &self.body_format),
-            "PUT" => send_body(client.put(&url), &body, &self.body_format),
-            "PATCH" => send_body(client.patch(&url), &body, &self.body_format),
+            "GET" => client.get(url),
+            "POST" => send_body(client.post(url), &body, &self.body_format),
+            "PUT" => send_body(client.put(url), &body, &self.body_format),
+            "PATCH" => send_body(client.patch(url), &body, &self.body_format),
             "DELETE" => {
-                let request = client.delete(&url);
+                let request = client.delete(url);
                 if body
                     .as_object()
                     .map(|object| !object.is_empty())
@@ -171,7 +224,7 @@ impl Skill for OpenApiSkill {
                     request
                 }
             }
-            _ => send_body(client.post(&url), &body, &self.body_format),
+            _ => send_body(client.post(url), &body, &self.body_format),
         };
         if let Some(value) = &self.auth_header {
             let name = reqwest::header::HeaderName::from_bytes(self.auth_header_name.as_bytes())
@@ -1208,12 +1261,15 @@ mod server_base_tests {
             auth_header: Some("Bearer test-token".to_string()),
             auth_header_name: "Authorization".to_string(),
         };
+        // Loopback listener: explicitly allow private network, as a
+        // production context does when that setting is on.
         let context = SkillContext::new(
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             ravenbot_core::SandboxTier::OsLevel,
-        );
+        )
+        .with_private_network(true);
         let result = skill
             .execute(&context, serde_json::json!({"id":"42","q":"active"}))
             .await
@@ -1267,12 +1323,15 @@ mod server_base_tests {
             auth_header: None,
             auth_header_name: "Authorization".to_string(),
         };
+        // Loopback listener: explicitly allow private network, as a
+        // production context does when that setting is on.
         let context = SkillContext::new(
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             ravenbot_core::SandboxTier::OsLevel,
-        );
+        )
+        .with_private_network(true);
         let result = skill
             .execute(
                 &context,
@@ -1296,6 +1355,124 @@ mod server_base_tests {
         assert_eq!(
             body, "name=report&size=3",
             "unexpected form body: {request}"
+        );
+    }
+
+    fn skill_for(server_base: &str, path_template: &str) -> OpenApiSkill {
+        OpenApiSkill {
+            id: "test__operation".to_string(),
+            name: "Operation".to_string(),
+            description: String::new(),
+            method: "GET".to_string(),
+            path_template: path_template.to_string(),
+            server_base: server_base.to_string(),
+            input_schema: serde_json::json!({"type":"object"}),
+            body_format: "json".to_string(),
+            query_parameters: Vec::new(),
+            auth_header: None,
+            auth_header_name: "Authorization".to_string(),
+        }
+    }
+
+    fn default_context() -> SkillContext {
+        SkillContext::new(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            ravenbot_core::SandboxTier::OsLevel,
+        )
+    }
+
+    #[test]
+    fn path_params_are_encoded_and_permissions_match_server_host() {
+        assert_eq!(
+            encode_path_param("../a b?x=1#frag\\y%z"),
+            "..%2Fa%20b%3Fx%3D1%23frag%5Cy%25z"
+        );
+        assert!(is_dot_segment(".."));
+        assert!(is_dot_segment("%2E%2e"));
+        assert!(!is_dot_segment("..%2Fadmin"));
+
+        let skill = skill_for("https://api.example.com/v3", "/pets/{id}");
+        assert_eq!(
+            skill.required_permissions(),
+            vec![ravenbot_core::Permission::Network {
+                domains: vec!["api.example.com".to_string()],
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_dot_segments_disallowed_hosts_and_metadata() {
+        // A bare `..` path param must not normalise away to another path.
+        let dot = skill_for("https://api.example.com", "/pets/{id}");
+        let error = dot
+            .execute(&default_context(), serde_json::json!({"id": ".."}))
+            .await
+            .expect_err("dot segment must be refused");
+        assert!(
+            matches!(error, SkillError::InvalidArguments(_)),
+            "expected invalid arguments, got {error:?}"
+        );
+
+        // The agent's network grant is checked against the final URL.
+        let granted_elsewhere =
+            default_context().with_network_domains(Some(vec!["other.example".to_string()]));
+        let skill = skill_for("https://api.example.com", "/pets/{id}");
+        let error = skill
+            .execute(&granted_elsewhere, serde_json::json!({"id": "42"}))
+            .await
+            .expect_err("host outside the agent grant must be refused");
+        assert!(
+            error.to_string().contains("does not allow api.example.com"),
+            "unexpected error: {error}"
+        );
+
+        // Cloud metadata addresses are refused before any request.
+        let metadata = skill_for("http://169.254.169.254", "/latest/meta-data");
+        let error = metadata
+            .execute(&default_context(), serde_json::json!({}))
+            .await
+            .expect_err("metadata address must be refused");
+        assert!(
+            matches!(error, SkillError::InvalidArguments(_)),
+            "expected invalid arguments, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_encodes_traversal_in_path_params() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).await.expect("read");
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"ok\":true}",
+                )
+                .await;
+            request
+        });
+
+        let skill = skill_for(&format!("http://{address}"), "/pets/{id}");
+        let context = default_context().with_private_network(true);
+        let result = skill
+            .execute(&context, serde_json::json!({"id": "../admin?x=1#frag"}))
+            .await
+            .expect("execute");
+        assert!(result.success, "result: {result:?}");
+
+        let request = server.await.expect("server");
+        assert!(
+            request.starts_with("GET /pets/..%2Fadmin%3Fx%3D1%23frag "),
+            "path param escaped the endpoint: {request}"
         );
     }
 

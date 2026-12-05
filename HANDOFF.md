@@ -9,12 +9,14 @@
 > Sections 2–3 describe the code as it was *before* the rebuild — treat the component sizes
 > and the "must be decomposed" notes as history, not as a to-do list.
 >
-> **⚠️ The CLI agent-engine layer no longer exists.** Anywhere below that mentions
-> `ravenbot-engines`, `list_engines` / `set_bot_engine`, `BotConfig.engine` /
-> `engine_model`, `EngineRequest`, ACP engines, or a BotSettings "Execution Engine"
-> picker is describing removed code. Those drivers shelled out to locally-installed
-> agent CLIs and were deleted so that **API providers are the single source of a bot's
-> brain** — see ROADMAP §25.3. Grep will not find any of those symbols in the tree.
+> **⚠️ CLI agent engines were removed, then re-added.** The first CLI layer
+> (`ravenbot-engines`, `list_engines` / `set_bot_engine`, `EngineRequest`, ACP
+> engines) was deleted so API providers were the single source of a bot's brain.
+> CLI agents have since been re-added in a new form: a bot's `engine`
+> (`native`/`cli`) plus `cli_config` (migration 087), with `probe_cli_agent`
+> for the BotSettings probe — see [`docs/CLI-AGENTS.md`](docs/CLI-AGENTS.md).
+> References below to the old symbols describe that removed first
+> implementation, not the current one.
 >
 > For the current state and the remaining gaps against Grok Bot and OpenBot, read
 > **[`docs/COMPARISON.md`](docs/COMPARISON.md)** instead. It is the shorter, current document.

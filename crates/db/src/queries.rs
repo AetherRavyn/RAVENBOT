@@ -21,6 +21,11 @@ impl BotQueries {
         Self::has_column(pool, "approval_mode").await
     }
 
+    /// Does the bots table have the migration-087 CLI agent columns?
+    async fn has_cli_columns(pool: &SqlitePool) -> bool {
+        Self::has_column(pool, "engine").await && Self::has_column(pool, "cli_config").await
+    }
+
     async fn has_column(pool: &SqlitePool, name: &str) -> bool {
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM pragma_table_info('bots') WHERE name = ?",
@@ -71,8 +76,40 @@ impl BotQueries {
             .approval_mode
             .clone()
             .unwrap_or_else(|| "ask".to_string());
+        let engine = row.engine.clone().unwrap_or_else(|| "native".to_string());
+        let cli_config = row.cli_config.clone();
+        let has_cli = Self::has_cli_columns(pool).await;
+        let has_skills = Self::has_skills_column(pool).await;
+        let has_approval = Self::has_approval_column(pool).await;
 
-        if Self::has_skills_column(pool).await && Self::has_approval_column(pool).await {
+        if has_cli && has_skills && has_approval {
+            sqlx::query(
+                "INSERT INTO bots (id, name, description, avatar_color, avatar_url, avatar_style, rank, specialty, status, config, permissions, is_orchestrator, delegate_to, skills, approval_mode, engine, cli_config, created_at, updated_at, last_active_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            .bind(&row.id)
+            .bind(&row.name)
+            .bind(&row.description)
+            .bind(&row.avatar_color)
+            .bind(&row.avatar_url)
+            .bind(&row.avatar_style)
+            .bind(&row.rank)
+            .bind(&row.specialty)
+            .bind(&row.status)
+            .bind(&row.config)
+            .bind(&row.permissions)
+            .bind(row.is_orchestrator)
+            .bind(&row.delegate_to)
+            .bind(&row.skills)
+            .bind(&approval)
+            .bind(&engine)
+            .bind(&cli_config)
+            .bind(&row.created_at)
+            .bind(&row.updated_at)
+            .bind(&row.last_active_at)
+            .execute(pool)
+            .await?;
+        } else if has_skills && has_approval {
             sqlx::query(
                 "INSERT INTO bots (id, name, description, avatar_color, avatar_url, avatar_style, rank, specialty, status, config, permissions, is_orchestrator, delegate_to, skills, approval_mode, created_at, updated_at, last_active_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -97,7 +134,7 @@ impl BotQueries {
             .bind(&row.last_active_at)
             .execute(pool)
             .await?;
-        } else if Self::has_skills_column(pool).await {
+        } else if has_skills {
             sqlx::query(
                 "INSERT INTO bots (id, name, description, avatar_color, avatar_url, avatar_style, rank, specialty, status, config, permissions, is_orchestrator, delegate_to, skills, created_at, updated_at, last_active_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -217,8 +254,39 @@ impl BotQueries {
             .approval_mode
             .clone()
             .unwrap_or_else(|| "ask".to_string());
+        let engine = row.engine.clone().unwrap_or_else(|| "native".to_string());
+        let cli_config = row.cli_config.clone();
+        let has_cli = Self::has_cli_columns(pool).await;
+        let has_skills = Self::has_skills_column(pool).await;
+        let has_approval = Self::has_approval_column(pool).await;
 
-        if Self::has_skills_column(pool).await && Self::has_approval_column(pool).await {
+        if has_cli && has_skills && has_approval {
+            sqlx::query(
+                "UPDATE bots SET name = ?, description = ?, avatar_color = ?, avatar_url = ?, avatar_style = ?, rank = ?, specialty = ?, status = ?, config = ?, permissions = ?, is_orchestrator = ?, delegate_to = ?, skills = ?, approval_mode = ?, engine = ?, cli_config = ?, updated_at = ?, last_active_at = ?
+                 WHERE id = ?"
+            )
+            .bind(&row.name)
+            .bind(&row.description)
+            .bind(&row.avatar_color)
+            .bind(&row.avatar_url)
+            .bind(&row.avatar_style)
+            .bind(&row.rank)
+            .bind(&row.specialty)
+            .bind(&row.status)
+            .bind(&row.config)
+            .bind(&row.permissions)
+            .bind(row.is_orchestrator)
+            .bind(&row.delegate_to)
+            .bind(&row.skills)
+            .bind(&approval)
+            .bind(&engine)
+            .bind(&cli_config)
+            .bind(&row.updated_at)
+            .bind(&row.last_active_at)
+            .bind(&row.id)
+            .execute(pool)
+            .await?;
+        } else if has_skills && has_approval {
             sqlx::query(
                 "UPDATE bots SET name = ?, description = ?, avatar_color = ?, avatar_url = ?, avatar_style = ?, rank = ?, specialty = ?, status = ?, config = ?, permissions = ?, is_orchestrator = ?, delegate_to = ?, skills = ?, approval_mode = ?, updated_at = ?, last_active_at = ?
                  WHERE id = ?"
@@ -242,7 +310,7 @@ impl BotQueries {
             .bind(&row.id)
             .execute(pool)
             .await?;
-        } else if Self::has_skills_column(pool).await {
+        } else if has_skills {
             sqlx::query(
                 "UPDATE bots SET name = ?, description = ?, avatar_color = ?, avatar_url = ?, avatar_style = ?, rank = ?, specialty = ?, status = ?, config = ?, permissions = ?, is_orchestrator = ?, delegate_to = ?, skills = ?, updated_at = ?, last_active_at = ?
                  WHERE id = ?"

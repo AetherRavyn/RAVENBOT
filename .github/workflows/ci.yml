@@ -102,6 +102,25 @@ jobs:
       - name: Visual regression snapshots
         run: bun run test:visual
 
+  # Formatting is a hard gate, unlike clippy above: `cargo fmt --check` has
+  # no known baseline debt to carry, so a failure here means the change
+  # itself is unformatted. Run `cargo fmt --all` (or `make format`) to fix.
+  # Actions in this job only are SHA-pinned (verified against upstream);
+  # the pre-existing jobs still use version tags and are left alone.
+  format:
+    name: Format check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust (with rustfmt)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest

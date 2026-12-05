@@ -53,6 +53,7 @@ const OPERATOR_EXTRA: &[&str] = &[
     "fetch_provider_models",
     "fetch_all_provider_models",
     "probe_ollama",
+    "probe_cli_agent",
     "create_thread",
     "send_message",
     "steer_thread",
@@ -210,6 +211,8 @@ mod tests {
 
     #[test]
     fn operators_can_run_work_but_not_administer_the_workspace() {
+        assert!(role_allows("operator", "probe_cli_agent"));
+        assert!(!role_allows("viewer", "probe_cli_agent"));
         assert!(role_allows("operator", "send_message"));
         assert!(role_allows("operator", "decide_approval"));
         assert!(role_allows("operator", "list_messages"));

@@ -34,6 +34,7 @@ use ravenbot_skills::{SkillContext, SkillKind, SkillRegistry};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -7061,6 +7062,645 @@ impl Runtime {
 
     /// The execution loop. Callers use [`Runtime::execute_run`], which also
     /// finalizes the run when this returns an error.
+    async fn execute_cli_agent_run(
+        &self,
+        run: &mut Run,
+        bot: &ravenbot_core::Bot,
+        messages: &[ravenbot_core::Message],
+        working_dirs: &[PathBuf],
+        _memory_context: &str,
+    ) -> Result<(), RuntimeError> {
+        use ravenbot_core::{BotEngine, CliAgentKind, MessageContent, RunOutcome};
+        use tokio::io::{AsyncRead, AsyncReadExt};
+
+        const MAX_OUTPUT_CHARS: usize = 200_000;
+        const EMIT_EVERY_MS: u64 = 120;
+        const EMIT_CHARS: usize = 512;
+
+        if bot.engine != BotEngine::Cli {
+            return Err(RuntimeError::TaskFailed("Not a CLI agent".to_string()));
+        }
+        let cfg = bot.cli_config.clone().unwrap_or_default();
+        // Confine an explicit working_dir unless the owner opted into host
+        // execution. This previously accepted any existing directory while
+        // implying a confinement that never happened.
+        let cwd = match cfg
+            .working_dir
+            .as_ref()
+            .map(|raw| raw.trim())
+            .filter(|raw| !raw.is_empty())
+        {
+            Some(raw) => {
+                let candidate = expand_home(raw);
+                if cfg.trusted_host {
+                    // Explicit host opt-in: any existing directory may be
+                    // used; a stale override falls back to the workspace.
+                    if candidate.exists() {
+                        candidate
+                    } else {
+                        working_dirs.first().cloned().unwrap_or_else(|| {
+                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                        })
+                    }
+                } else {
+                    let canonical = candidate.canonicalize().map_err(|e| {
+                        RuntimeError::TaskFailed(format!(
+                            "CLI agent working_dir '{}' must be an existing directory inside a configured working directory (trusted_host=false): {}",
+                            candidate.display(),
+                            e
+                        ))
+                    })?;
+                    let inside = working_dirs.iter().any(|root| {
+                        root.canonicalize()
+                            .map(|root| canonical == root || canonical.starts_with(&root))
+                            .unwrap_or(false)
+                    });
+                    if !inside {
+                        return Err(RuntimeError::TaskFailed(format!(
+                            "CLI agent working_dir '{}' is outside the configured working directories and trusted_host=false; refusing to run outside the workspace",
+                            candidate.display()
+                        )));
+                    }
+                    canonical
+                }
+            }
+            None => working_dirs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+        };
+
+        // Build a prompt with agent identity/role and recent conversation context.
+        let mut recent = String::new();
+        let tail: Vec<&ravenbot_core::Message> = messages.iter().rev().take(12).collect();
+        for m in tail.into_iter().rev() {
+            let role = match m.role {
+                ravenbot_core::MessageRole::User => "User",
+                ravenbot_core::MessageRole::Assistant => "Assistant",
+                ravenbot_core::MessageRole::System => "System",
+                ravenbot_core::MessageRole::Tool => "Tool",
+            };
+            let text = match &m.content {
+                MessageContent::Text { text, .. } => text.as_str(),
+                _ => continue,
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let max_msg_chars = 8000usize;
+            let clipped = if trimmed.chars().count() > max_msg_chars {
+                let s: String = trimmed.chars().take(max_msg_chars).collect();
+                format!("{}…", s)
+            } else {
+                trimmed.to_string()
+            };
+            recent.push_str(&format!("- {}: {}\n", role, clipped));
+        }
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, ravenbot_core::MessageRole::User))
+            .and_then(|m| match &m.content {
+                MessageContent::Text { text, .. } => Some(text.trim().to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if last_user.is_empty() {
+            return Err(RuntimeError::TaskFailed(
+                "CLI agent needs a user message".to_string(),
+            ));
+        }
+        let role = bot
+            .config
+            .custom_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Software engineering assistant.");
+        let prompt = format!(
+            "You are {name}, a coding agent running in RAVENBOT.\nRole/context: {role}\nWorking directory: {cwd}\nInstruction: Solve the user's request in the current workspace. Inspect files, make necessary changes, and report clearly. Do the work now.\n\nRecent conversation:\n{recent}\nCurrent request:\n{last_user}\n",
+            name = bot.name,
+            role = role,
+            cwd = cwd.display(),
+            recent = if recent.trim().is_empty() { "- (no prior messages)\n" } else { &recent },
+            last_user = last_user,
+        );
+
+        self.emit(StreamEvent::Status {
+            bot_id: bot.id,
+            thread_id: run.thread_id,
+            state: "running_tool".to_string(),
+        });
+        let program = cfg.resolved_command();
+        let mut args = cfg.args.clone();
+        match cfg.kind {
+            CliAgentKind::OpenCode => {
+                if args.is_empty() {
+                    args.extend(["run".to_string(), prompt.clone()]);
+                } else {
+                    args.push(prompt.clone());
+                }
+            }
+            CliAgentKind::ClaudeCode => {
+                if args.is_empty() {
+                    // No dangerous skip flags.
+                    args.extend([
+                        "-p".to_string(),
+                        "--output-format".to_string(),
+                        "text".to_string(),
+                        prompt.clone(),
+                    ]);
+                } else {
+                    args.push(prompt.clone());
+                }
+            }
+            CliAgentKind::Codex => {
+                if args.is_empty() {
+                    // Plain exec is fine; --json not required.
+                    args.extend([
+                        "exec".to_string(),
+                        "--skip-git-repo-check".to_string(),
+                        prompt.clone(),
+                    ]);
+                } else {
+                    args.push(prompt.clone());
+                }
+            }
+            CliAgentKind::Pi => {
+                if args.is_empty() {
+                    args.extend(["-p".to_string(), prompt.clone()]);
+                } else {
+                    args.push(prompt.clone());
+                }
+            }
+            CliAgentKind::GrokBuild => {
+                if args.is_empty() {
+                    // Headless per xAI docs: `grok -p "<task>" --output-format streaming-json`.
+                    // streaming-json emits JSON lines (v1: plain-text extraction
+                    // includes that JSON; parsing it is a later refinement).
+                    args.extend([
+                        "-p".to_string(),
+                        prompt.clone(),
+                        "--output-format".to_string(),
+                        "streaming-json".to_string(),
+                    ]);
+                } else {
+                    args.push(prompt.clone());
+                }
+            }
+            CliAgentKind::Custom => {
+                if !args.iter().any(|a| a.contains("{prompt}")) {
+                    args.push(prompt.clone());
+                } else {
+                    args = args
+                        .into_iter()
+                        .map(|a| {
+                            a.replace("{prompt}", &prompt)
+                                .replace("{cwd}", &cwd.display().to_string())
+                        })
+                        .collect();
+                }
+            }
+        }
+
+        // Run through the sandbox runner for the bot's tier instead of a
+        // bare host spawn. `trusted_host` is the explicit host opt-in; any
+        // other tier fails closed in `SandboxRunner::command` when no
+        // isolation backend is available.
+        let tier = if cfg.trusted_host {
+            ravenbot_core::SandboxTier::Host
+        } else {
+            bot.config.sandbox_tier.clone()
+        };
+        let mut bind_paths: Vec<PathBuf> = working_dirs.to_vec();
+        if cwd.exists() && !bind_paths.contains(&cwd) {
+            bind_paths.push(cwd.clone());
+        }
+        let runner = ravenbot_skills::exec::runner_from_tier(tier.clone(), &bind_paths);
+        let mut cmd = runner.command(&program, &args, Some(&cwd)).map_err(|e| {
+            RuntimeError::TaskFailed(format!(
+                "CLI agent sandbox refused to start '{}' (tier={:?}, trusted_host={}): {}",
+                program, tier, cfg.trusted_host, e
+            ))
+        })?;
+        // `SandboxRunner` already cleared the environment to its own
+        // allowlist (which excludes ambient credentials such as SSH agent
+        // sockets). Overlay only the bot's explicitly configured env, in
+        // both modes — never log values.
+        for (k, v) in &cfg.env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
+
+        // Heartbeat for the whole CLI invocation: a long-running external
+        // agent must look alive to the stall watchdog like a native tool.
+        let _progress_lease =
+            self.progress_lease(run.id, "tool", Some(cfg.kind.as_str().to_string()));
+
+        let timeout = std::time::Duration::from_secs(cfg.timeout_secs.max(5).min(3600));
+        let mut child = cmd.spawn().map_err(|e| {
+            RuntimeError::TaskFailed(format!("Failed to start CLI agent '{}': {}", program, e))
+        })?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
+
+        // Append at most `cap` chars in total; excess output is still
+        // drained (so the child never blocks on a full pipe) but discarded.
+        // Returns true when anything was dropped.
+        fn push_bounded(buf: &mut String, chunk: &str, cap: usize) -> bool {
+            let remaining = cap.saturating_sub(buf.chars().count());
+            if remaining == 0 {
+                return !chunk.is_empty();
+            }
+            let piece: String = chunk.chars().take(remaining).collect();
+            let dropped = piece.chars().count() < chunk.chars().count();
+            buf.push_str(&piece);
+            dropped
+        }
+
+        fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
+            mut reader: R,
+            is_stderr: bool,
+            tx: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
+        ) {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                            if tx.send((chunk, is_stderr)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        if let Some(out) = stdout {
+            spawn_reader(out, false, tx.clone());
+        }
+        if let Some(err) = stderr {
+            spawn_reader(err, true, tx.clone());
+        }
+        drop(tx);
+
+        let mut collected = String::new();
+        let mut stdout_buf = String::new();
+        let mut stderr_buf = String::new();
+        let mut pending_emit = String::new();
+        let mut truncated = false;
+        let mut last_emit = tokio::time::Instant::now();
+        let started = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(150));
+        let mut cancelled = false;
+        let mut paused = false;
+        let mut kill_triggered = false;
+        let mut timed_out = false;
+        let mut exit_status: Option<std::process::ExitStatus> = None;
+        let mut child_done = false;
+        let mut readers_done = false;
+
+        loop {
+            if child_done && readers_done {
+                break;
+            }
+            tokio::select! {
+                _ = tick.tick() => {
+                    if self.kill_switch.is_triggered().await {
+                        kill_triggered = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    if self.is_cancelled(run.id) {
+                        cancelled = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    if self.is_pause_requested(run.id) {
+                        paused = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    if started.elapsed() >= timeout {
+                        timed_out = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    if !pending_emit.is_empty() && last_emit.elapsed() >= std::time::Duration::from_millis(EMIT_EVERY_MS) {
+                        self.emit(StreamEvent::Delta { bot_id: bot.id, thread_id: run.thread_id, content: std::mem::take(&mut pending_emit) });
+                        last_emit = tokio::time::Instant::now();
+                    }
+                }
+                maybe = rx.recv(), if !readers_done => {
+                    match maybe {
+                        Some((chunk, is_stderr)) => {
+                            if is_stderr {
+                                truncated |=
+                                    push_bounded(&mut stderr_buf, &chunk, MAX_OUTPUT_CHARS);
+                            } else {
+                                truncated |=
+                                    push_bounded(&mut stdout_buf, &chunk, MAX_OUTPUT_CHARS);
+                            }
+                            // Respect max output cap for collected content.
+                            let remaining = MAX_OUTPUT_CHARS.saturating_sub(collected.chars().count());
+                            if remaining == 0 {
+                                truncated = true;
+                            } else {
+                                let mut piece = String::new();
+                                for ch in chunk.chars().take(remaining) {
+                                    piece.push(ch);
+                                }
+                                if piece.chars().count() < chunk.chars().count() {
+                                    truncated = true;
+                                }
+                                if !piece.is_empty() {
+                                    collected.push_str(&piece);
+                                    // Emit stdout/stderr live so user sees progress.
+                                    pending_emit.push_str(&piece);
+                                    if pending_emit.len() >= EMIT_CHARS && last_emit.elapsed() >= std::time::Duration::from_millis(EMIT_EVERY_MS) {
+                                        self.emit(StreamEvent::Delta { bot_id: bot.id, thread_id: run.thread_id, content: std::mem::take(&mut pending_emit) });
+                                        last_emit = tokio::time::Instant::now();
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            readers_done = true;
+                        }
+                    }
+                }
+                status = child.wait(), if !child_done => {
+                    child_done = true;
+                    exit_status = status.ok();
+                    // keep draining rx until channel closes
+                }
+            }
+        }
+
+        if !child_done {
+            exit_status = child.wait().await.ok();
+        }
+        // Drain any remaining output quickly (non-blocking best effort).
+        while let Ok((chunk, is_stderr)) = rx.try_recv() {
+            if is_stderr {
+                truncated |= push_bounded(&mut stderr_buf, &chunk, MAX_OUTPUT_CHARS);
+            } else {
+                truncated |= push_bounded(&mut stdout_buf, &chunk, MAX_OUTPUT_CHARS);
+            }
+            if collected.chars().count() < MAX_OUTPUT_CHARS {
+                let remaining = MAX_OUTPUT_CHARS.saturating_sub(collected.chars().count());
+                let piece: String = chunk.chars().take(remaining).collect();
+                if !piece.is_empty() {
+                    collected.push_str(&piece);
+                    pending_emit.push_str(&piece);
+                }
+                if chunk.chars().count() > remaining {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
+        }
+        if !pending_emit.is_empty() {
+            self.emit(StreamEvent::Delta {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                content: std::mem::take(&mut pending_emit),
+            });
+        }
+
+        // Audit and usage for every exit path (success, failure, timeout,
+        // cancel, pause, kill switch). Only kind/program/cwd/exit_code are
+        // recorded — never env values, the prompt, or output text.
+        let est_tokens = ((prompt.chars().count() + collected.chars().count()) / 4) as u64;
+        run.add_usage(est_tokens, 0.0);
+        let _ = self
+            .budget_manager
+            .record_usage(bot.id, est_tokens, 0.0)
+            .await;
+        let _ = self
+            .audit_logger
+            .log_tool_call(
+                bot.id,
+                Some(run.id),
+                Some(run.thread_id),
+                "cli_agent",
+                serde_json::json!({
+                    "kind": cfg.kind.as_str(),
+                    "program": program,
+                    "cwd": cwd.display().to_string(),
+                    "exit_code": exit_status.and_then(|s| s.code()),
+                    "tier": format!("{:?}", tier),
+                    "trusted_host": cfg.trusted_host,
+                    "truncated": truncated,
+                    "estimated_tokens": est_tokens,
+                }),
+            )
+            .await;
+        self.emit(StreamEvent::Usage {
+            thread_id: run.thread_id,
+            tokens: run.tokens_consumed,
+            cost: run.cost_estimate,
+        });
+
+        if paused {
+            // Mirror the native loop: a resumable pause is returned as
+            // `Paused` and the `execute_run` wrapper parks the run. The
+            // partial output is persisted first so it is not lost.
+            let mut text = collected.trim().to_string();
+            if text.is_empty() {
+                text = "(CLI agent paused)".to_string();
+            } else {
+                text.push_str("\n\n[paused]");
+            }
+            if truncated {
+                text.push_str("\n\n[output truncated at 200000 chars]");
+            }
+            let msg = ravenbot_core::Message::assistant_from_bot(
+                run.thread_id,
+                bot.id,
+                bot.name.clone(),
+                text,
+            );
+            let _ = ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await?;
+            self.emit(StreamEvent::Status {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                state: "paused".to_string(),
+            });
+            return Err(RuntimeError::Paused {
+                reason: "Run paused while CLI agent was running".to_string(),
+                sources: ravenbot_core::SourceAccumulator::default(),
+                hosted_search_uses_remaining: 0,
+            });
+        }
+
+        if kill_triggered {
+            // Mirror the native loop: the kill switch is an Err and the
+            // `execute_run` wrapper finalizes the run as a failure.
+            let mut text = collected.trim().to_string();
+            if text.is_empty() {
+                text = "(CLI agent stopped: kill switch)".to_string();
+            } else {
+                text.push_str("\n\n[kill switch]");
+            }
+            if truncated {
+                text.push_str("\n\n[output truncated at 200000 chars]");
+            }
+            let msg = ravenbot_core::Message::assistant_from_bot(
+                run.thread_id,
+                bot.id,
+                bot.name.clone(),
+                text,
+            );
+            let _ = ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await?;
+            self.emit(StreamEvent::Status {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                state: "cancelled".to_string(),
+            });
+            return Err(RuntimeError::KillSwitchActive(
+                "Kill switch triggered during CLI agent execution".to_string(),
+            ));
+        }
+
+        if cancelled {
+            let mut text = collected.trim().to_string();
+            if text.is_empty() {
+                text = "(CLI agent cancelled)".to_string();
+            } else {
+                text.push_str("\n\n[cancelled]");
+            }
+            if truncated {
+                text.push_str("\n\n[output truncated at 200000 chars]");
+            }
+            let msg = ravenbot_core::Message::assistant_from_bot(
+                run.thread_id,
+                bot.id,
+                bot.name.clone(),
+                text,
+            );
+            let _ = ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await?;
+            run.complete(RunOutcome::Cancelled {
+                reason: Some("Cancelled by user".to_string()),
+            });
+            ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
+            self.emit(StreamEvent::Status {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                state: "cancelled".to_string(),
+            });
+            return Ok(());
+        }
+
+        if timed_out {
+            let mut text = collected.trim().to_string();
+            let note = format!("CLI agent timed out after {}s", timeout.as_secs());
+            if text.is_empty() {
+                text = note.clone();
+            } else {
+                text.push_str("\n\n[");
+                text.push_str(&note);
+                text.push(']');
+            }
+            if truncated {
+                text.push_str("\n\n[output truncated at 200000 chars]");
+            }
+            let msg = ravenbot_core::Message::assistant_from_bot(
+                run.thread_id,
+                bot.id,
+                bot.name.clone(),
+                text.clone(),
+            );
+            let _ = ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await?;
+            run.complete(RunOutcome::Failure {
+                error: note.clone(),
+            });
+            ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
+            self.emit(StreamEvent::Status {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                state: "done".to_string(),
+            });
+            return Err(RuntimeError::TaskFailed(note));
+        }
+
+        let stdout_text = stdout_buf.trim().to_string();
+        let stderr_text = stderr_buf.trim().to_string();
+        let mut text = if !stdout_text.is_empty() {
+            stdout_text.clone()
+        } else {
+            String::new()
+        };
+        if text.is_empty() && !stderr_text.is_empty() {
+            text = format!("CLI agent produced no stdout.\n\nstderr:\n{}", stderr_text);
+        }
+        if text.is_empty() {
+            let ok = exit_status.map(|s| s.success()).unwrap_or(false);
+            text = if ok {
+                "(CLI agent completed with no output)".to_string()
+            } else {
+                format!(
+                    "CLI agent failed with exit code {:?}",
+                    exit_status.and_then(|s| s.code())
+                )
+            };
+        }
+        let ok = exit_status.map(|s| s.success()).unwrap_or(false);
+        if !ok && !stderr_text.is_empty() && !text.contains(&stderr_text) {
+            text.push_str("\n\n[stderr]\n");
+            text.push_str(&stderr_text);
+        }
+        if truncated {
+            text.push_str("\n\n[output truncated at 200000 chars]");
+        }
+
+        let msg = ravenbot_core::Message::assistant_from_bot(
+            run.thread_id,
+            bot.id,
+            bot.name.clone(),
+            text.clone(),
+        );
+        ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await?;
+
+        // Final delta is not emitted again (we already streamed chunks). Persisted message is the source of truth.
+        if ok {
+            run.complete(RunOutcome::Success {
+                result: format!("CLI agent {} finished", cfg.kind.display_name()),
+            });
+            ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
+            self.emit(StreamEvent::Status {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                state: "done".to_string(),
+            });
+            Ok(())
+        } else {
+            let err = format!(
+                "CLI agent {} exited with code {:?}",
+                cfg.kind.display_name(),
+                exit_status.and_then(|s| s.code())
+            );
+            run.complete(RunOutcome::Failure { error: err.clone() });
+            ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
+            self.emit(StreamEvent::Status {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                state: "done".to_string(),
+            });
+            Err(RuntimeError::TaskFailed(err))
+        }
+    }
+
     async fn execute_run_inner(&self, run: &mut Run) -> Result<(), RuntimeError> {
         // Check kill switch first
         if self.kill_switch.is_triggered().await {
@@ -7172,6 +7812,7 @@ impl Runtime {
         // Small-talk responses should not pay for tool assembly, memory lookup,
         // plugin/MCP warming, or agent orchestration before the first token.
         if !hosted_web_search
+            && bot.engine != ravenbot_core::BotEngine::Cli
             && is_simple_conversational_turn(&bot.name, last_user_message, &messages)
             && self
                 .execute_simple_conversational_turn(run, &bot, &messages, last_user_message)
@@ -7198,6 +7839,12 @@ impl Runtime {
                 .await
                 .unwrap_or_default()
         };
+
+        if bot.engine == ravenbot_core::BotEngine::Cli {
+            return self
+                .execute_cli_agent_run(run, &bot, &messages, &working_dirs, &memory_context)
+                .await;
+        }
 
         // Build the provider chain (honoring the bot's configured model id and
         // optional fallback provider), or the injected override (tests/dev).

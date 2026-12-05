@@ -89,10 +89,11 @@ export function t(key: TranslationKey, params?: Record<string, string | number>)
     ?? getNestedValue(locales.en, key)
     ?? key;
 
-  // Replace parameters
+  // Replace parameters (every occurrence; split/join so a value containing
+  // `$` patterns such as `$&` is inserted literally, not interpreted).
   if (params) {
     Object.entries(params).forEach(([paramKey, value]) => {
-      translation = translation.replace(`{{${paramKey}}}`, String(value));
+      translation = translation.split(`{{${paramKey}}}`).join(String(value));
     });
   }
 
