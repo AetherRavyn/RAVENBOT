@@ -202,7 +202,19 @@
     "blockedBy": "ブロック — 付与されたスキル此项を必要としています",
     "scopeLabel": "適用範囲",
     "scopePh": "カンマ区切り。/ または * は制限なしを意味します。",
-    "tabMemory": "メモリ"
+    "tabMemory": "メモリ",
+    "permRulesTitle": "権限ルール",
+    "permRulesHint": "拒否が最優先、次に確認、最後に許可です。順序で結果が変わることはありません。",
+    "permRulesTool": "ツール",
+    "permRulesPattern": "パターン",
+    "permRulesEffect": "効果",
+    "permRulesAllow": "許可",
+    "permRulesAsk": "確認",
+    "permRulesDeny": "拒否",
+    "permRulesAdd": "ルールを追加",
+    "permRulesRemove": "ルールを削除",
+    "permRulesToolPh": "shell_exec または *",
+    "permRulesPatternPh": "プレフィックス* または部分文字列"
   },
   "imageGen": {
     "title": "生成画像",

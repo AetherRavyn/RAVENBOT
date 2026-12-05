@@ -202,7 +202,19 @@
     "deleteTitle": "Удалить «{{name}}»?",
     "deleteDesc": "Агент, его настройки памяти и все связанные ветки чата будут удалены без возможности восстановления.",
     "confirmDelete": "Подтвердить удаление",
-    "tabMemory": "Память"
+    "tabMemory": "Память",
+    "permRulesTitle": "Правила разрешений",
+    "permRulesHint": "Запретить важнее всего, затем Спрашивать, затем Разрешить — порядок никогда не меняет результат.",
+    "permRulesTool": "Инструмент",
+    "permRulesPattern": "Шаблон",
+    "permRulesEffect": "Действие",
+    "permRulesAllow": "Разрешить",
+    "permRulesAsk": "Спрашивать",
+    "permRulesDeny": "Запретить",
+    "permRulesAdd": "Добавить правило",
+    "permRulesRemove": "Удалить правило",
+    "permRulesToolPh": "shell_exec или *",
+    "permRulesPatternPh": "префикс* или подстрока"
   },
   "imageGen": {
     "title": "Сгенерированное изображение",

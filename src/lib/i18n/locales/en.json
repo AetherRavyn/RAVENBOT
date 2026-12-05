@@ -202,7 +202,19 @@
     "deleteTitle": "Delete \"{{name}}\"?",
     "deleteDesc": "This will permanently remove this agent, its memory configurations, and all associated chat threads.",
     "confirmDelete": "Confirm Deletion",
-    "tabMemory": "Memory"
+    "tabMemory": "Memory",
+    "permRulesTitle": "Permission Rules",
+    "permRulesHint": "Deny wins first, then Ask, then Allow — order never changes the result.",
+    "permRulesTool": "Tool",
+    "permRulesPattern": "Pattern",
+    "permRulesEffect": "Effect",
+    "permRulesAllow": "Allow",
+    "permRulesAsk": "Ask",
+    "permRulesDeny": "Deny",
+    "permRulesAdd": "Add rule",
+    "permRulesRemove": "Remove rule",
+    "permRulesToolPh": "shell_exec or *",
+    "permRulesPatternPh": "prefix* or substring"
   },
   "imageGen": {
     "title": "Generated image",

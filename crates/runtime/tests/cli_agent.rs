@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ravenbot_core::{
-    Bot, BotEngine, CliAgentConfig, CliAgentKind, Message, MessageContent, MessageRole, Run,
-    RunOutcome, RunState, Thread,
+    Bot, BotEngine, CliAgentConfig, CliAgentKind, Message, MessageContent, MessageRole,
+    PermissionRule, PermissionRuleEffect, Run, RunOutcome, RunState, Thread,
 };
 use ravenbot_runtime::Runtime;
 
@@ -61,6 +61,87 @@ async fn last_assistant_text(db: &ravenbot_db::Database, thread_id: uuid::Uuid) 
             _ => None,
         })
         .unwrap_or_default()
+}
+
+fn permission_rule(tool: &str, pattern: &str, effect: PermissionRuleEffect) -> PermissionRule {
+    PermissionRule {
+        tool: tool.to_string(),
+        pattern: pattern.to_string(),
+        effect,
+    }
+}
+
+/// Seed a custom-kind CLI bot whose fake script drops a marker file in
+/// its working dir (so a test can prove whether the script ever ran),
+/// then execute one run. Returns the db, the finished run, the
+/// `execute_run` result as an error string, the thread id, and the
+/// working dir.
+async fn seed_and_run_custom_cli_with_rules(
+    name: &str,
+    rules: Vec<PermissionRule>,
+    user_text: &str,
+) -> (
+    ravenbot_db::Database,
+    Run,
+    Result<(), String>,
+    uuid::Uuid,
+    PathBuf,
+) {
+    let (db, mut bot, thread) = seed_db(name).await;
+    let work_dir = temp_path(&format!("{name}-work"));
+    std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+    let script = write_fake_cli_script(
+        &work_dir,
+        "fake-cli.sh",
+        "#!/bin/sh\nprintf 'FAKE_CLI_REPLY:%s\\n' \"$1\"\ntouch cli-ran.marker\n",
+    );
+
+    bot.engine = BotEngine::Cli;
+    bot.config.permission_rules = rules;
+    bot.cli_config = Some(CliAgentConfig {
+        kind: CliAgentKind::Custom,
+        command: script.display().to_string(),
+        args: vec!["{prompt}".to_string()],
+        working_dir: Some(work_dir.display().to_string()),
+        env: std::collections::BTreeMap::new(),
+        timeout_secs: 30,
+        // Trusted fixture script (see the success test below).
+        trusted_host: true,
+    });
+    ravenbot_db::queries::BotQueries::update(db.pool(), &bot)
+        .await
+        .expect("update bot");
+
+    let user_msg = Message::user(thread.id, user_text);
+    ravenbot_db::queries::MessageQueries::insert(db.pool(), &user_msg)
+        .await
+        .expect("insert user message");
+
+    let mut run = Run::new(bot.id, thread.id);
+    ravenbot_db::queries::RunQueries::insert(db.pool(), &run)
+        .await
+        .expect("insert run");
+
+    let runtime = Arc::new(Runtime::new(db.clone()));
+    let result = runtime
+        .execute_run(&mut run)
+        .await
+        .map_err(|err| err.to_string());
+    let thread_id = thread.id;
+    (db, run, result, thread_id, work_dir)
+}
+
+async fn cli_blocked_audit_count(db: &ravenbot_db::Database, thread_id: uuid::Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE thread_id = ? AND event_kind = 'ToolCall' \
+         AND json_extract(event, '$.ToolCall.tool_name') = 'cli_agent' \
+         AND json_extract(event, '$.ToolCall.arguments.blocked') = 1",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(db.pool())
+    .await
+    .expect("count blocked cli audit rows")
 }
 
 #[tokio::test]
@@ -334,5 +415,128 @@ async fn cli_kill_switch_during_run_fails_run() {
         RunState::Failed,
         "kill-switched CLI run should be Failed, got {:?}",
         run.state
+    );
+}
+
+#[tokio::test]
+async fn cli_permission_deny_wildcard_blocks_custom_script_before_spawn() {
+    let (db, run, result, thread_id, work_dir) = seed_and_run_custom_cli_with_rules(
+        "custom-perm-wildcard-deny",
+        vec![permission_rule(
+            "*",
+            "secret-token",
+            PermissionRuleEffect::Deny,
+        )],
+        "please deploy the secret-token now",
+    )
+    .await;
+
+    let err = result.expect_err("a matching Deny rule should refuse the CLI run");
+    assert!(
+        err.contains("permission rule denied") && err.contains("secret-token"),
+        "error should name the deny rule, got: {err}"
+    );
+    assert!(
+        matches!(
+            &run.outcome,
+            Some(RunOutcome::Failure { error }) if error.contains("permission rule denied")
+        ),
+        "denied CLI run should complete as Failure, got {:?}",
+        run.outcome
+    );
+    assert_eq!(run.state, RunState::Failed);
+    assert!(
+        !work_dir.join("cli-ran.marker").exists(),
+        "the fake CLI script must never run when a Deny rule matches"
+    );
+
+    let assistant = last_assistant_text(&db, thread_id).await;
+    assert!(
+        assistant.contains("permission rule denied")
+            && assistant.contains("*")
+            && assistant.contains("secret-token"),
+        "assistant message should explain the deny rule (tool/pattern), got: {assistant:?}"
+    );
+    assert!(
+        !assistant.contains("FAKE_CLI_REPLY"),
+        "script output must not appear when blocked, got: {assistant:?}"
+    );
+    assert_eq!(
+        cli_blocked_audit_count(&db, thread_id).await,
+        1,
+        "the blocked CLI invocation should be audited once (cli_agent, blocked)"
+    );
+}
+
+#[tokio::test]
+async fn cli_permission_deny_nonmatching_pattern_runs_custom_script() {
+    let (db, run, result, thread_id, work_dir) = seed_and_run_custom_cli_with_rules(
+        "custom-perm-deny-nomatch",
+        vec![permission_rule(
+            "*",
+            "never-matches-this-prompt",
+            PermissionRuleEffect::Deny,
+        )],
+        "hello from test",
+    )
+    .await;
+
+    result.expect("a non-matching Deny rule should not block the CLI run");
+    assert!(
+        matches!(run.outcome, Some(RunOutcome::Success { .. })),
+        "expected success outcome, got {:?}",
+        run.outcome
+    );
+    assert!(
+        work_dir.join("cli-ran.marker").exists(),
+        "the fake CLI script should have run when no Deny rule matches"
+    );
+    let assistant = last_assistant_text(&db, thread_id).await;
+    assert!(
+        assistant.contains("FAKE_CLI_REPLY:") && assistant.contains("hello from test"),
+        "assistant message should contain script output, got: {assistant:?}"
+    );
+}
+
+#[tokio::test]
+async fn cli_permission_deny_by_kind_blocks_custom_script() {
+    let (db, run, result, thread_id, work_dir) = seed_and_run_custom_cli_with_rules(
+        "custom-perm-kind-deny",
+        vec![permission_rule(
+            "custom",
+            "deploy",
+            PermissionRuleEffect::Deny,
+        )],
+        "deploy the thing",
+    )
+    .await;
+
+    let err = result.expect_err("a Deny rule for the CLI kind should refuse the run");
+    assert!(
+        err.contains("permission rule denied") && err.contains("custom"),
+        "error should name the kind deny rule, got: {err}"
+    );
+    assert!(
+        matches!(
+            &run.outcome,
+            Some(RunOutcome::Failure { error }) if error.contains("permission rule denied")
+        ),
+        "denied CLI run should complete as Failure, got {:?}",
+        run.outcome
+    );
+    assert!(
+        !work_dir.join("cli-ran.marker").exists(),
+        "the fake CLI script must never run when its kind is denied"
+    );
+    let assistant = last_assistant_text(&db, thread_id).await;
+    assert!(
+        assistant.contains("permission rule denied") && assistant.contains("deploy"),
+        "assistant message should explain the deny rule, got: {assistant:?}"
+    );
+    assert!(!assistant.contains("FAKE_CLI_REPLY"));
+    assert_eq!(
+        cli_blocked_audit_count(&db, thread_id).await,
+        1,
+        "the blocked CLI invocation should be audited once (cli_agent, blocked)"
     );
 }

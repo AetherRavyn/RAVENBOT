@@ -202,7 +202,19 @@
     "deleteTitle": "\"{{name}}\" 에이전트를 삭제할까요?",
     "deleteDesc": "이 에이전트와 메모리 설정, 연결된 모든 대화가 영구적으로 삭제돼요.",
     "confirmDelete": "삭제 확인",
-    "tabMemory": "메모리"
+    "tabMemory": "메모리",
+    "permRulesTitle": "권한 규칙",
+    "permRulesHint": "거부가 최우선이고, 그 다음 확인, 마지막으로 허용입니다. 순서는 결과를 바꾸지 않습니다.",
+    "permRulesTool": "도구",
+    "permRulesPattern": "패턴",
+    "permRulesEffect": "효과",
+    "permRulesAllow": "허용",
+    "permRulesAsk": "확인",
+    "permRulesDeny": "거부",
+    "permRulesAdd": "규칙 추가",
+    "permRulesRemove": "규칙 제거",
+    "permRulesToolPh": "shell_exec 또는 *",
+    "permRulesPatternPh": "접두사* 또는 부분 문자열"
   },
   "imageGen": {
     "title": "생성된 이미지",

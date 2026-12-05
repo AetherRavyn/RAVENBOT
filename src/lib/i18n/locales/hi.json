@@ -202,7 +202,19 @@
     "deleteTitle": "\"{{name}}\" हटाएँ?",
     "deleteDesc": "इससे यह एजेंट, उसकी मेमोरी सेटिंग्स और जुड़े सभी चैट थ्रेड हमेशा के लिए हट जाएँगे।",
     "confirmDelete": "हटाना पक्का करें",
-    "tabMemory": "मेमोरी"
+    "tabMemory": "मेमोरी",
+    "permRulesTitle": "अनुमति नियम",
+    "permRulesHint": "मना करें सबसे पहले जीतता है, फिर पूछें, फिर अनुमति दें — क्रम परिणाम कभी नहीं बदलता।",
+    "permRulesTool": "उपकरण",
+    "permRulesPattern": "पैटर्न",
+    "permRulesEffect": "प्रभाव",
+    "permRulesAllow": "अनुमति दें",
+    "permRulesAsk": "पूछें",
+    "permRulesDeny": "मना करें",
+    "permRulesAdd": "नियम जोड़ें",
+    "permRulesRemove": "नियम हटाएं",
+    "permRulesToolPh": "shell_exec या *",
+    "permRulesPatternPh": "उपसर्ग* या सबस्ट्रिंग"
   },
   "imageGen": {
     "title": "जनरेट की गई इमेज",

@@ -13,10 +13,8 @@ const VIEWER_EXTRA: &[&str] = &[
     "get_current_account",
     "logout_account",
     "open_main_window",
-    "show_attention_island_command",
     "computer_capabilities",
     "default_workspace_for",
-    "summarize_workspace",
     // The backend permits only denial or bare cancellation for these commands.
     "decide_approval",
     "answer_question",
@@ -36,8 +34,6 @@ const VIEWER_DENY: &[&str] = &[
     "get_service_status",
     "get_autostart_enabled",
     "get_remote_status",
-    "list_remote_devices",
-    "list_workspace_grants",
     "list_workspace_members",
     "list_audit_entries",
     "export_audit_log",
@@ -49,7 +45,6 @@ const VIEWER_DENY: &[&str] = &[
 const OPERATOR_EXTRA: &[&str] = &[
     "get_model_catalog",
     "get_configured_providers",
-    "get_provider_base_url",
     "fetch_provider_models",
     "fetch_all_provider_models",
     "probe_ollama",
@@ -127,17 +122,13 @@ const OPERATOR_EXTRA: &[&str] = &[
     "browser_dock_close_tab",
     "browser_dock_reorder_tabs",
     "browser_dock_set_bounds",
-    "browser_dock_navigate",
     "browser_dock_back",
     "browser_dock_forward",
     "browser_dock_reload",
     "browser_dock_hide",
-    "browser_dock_destroy",
     "browser_dock_eval",
     "browser_dock_user_eval",
-    "browser_dock_takeover",
     "browser_dock_set_takeover",
-    "browser_dock_focus",
     "browser_dock_record_start",
     "browser_dock_record_status",
     "browser_dock_record_stop",
@@ -206,7 +197,6 @@ mod tests {
         assert!(!role_allows("viewer", "set_provider_api_key"));
         assert!(!role_allows("viewer", "get_mcp_server_env"));
         assert!(!role_allows("viewer", "reveal_vault_item"));
-        assert!(!role_allows("viewer", "list_remote_devices"));
         assert!(!role_allows("viewer", "list_workspace_members"));
         assert!(!role_allows("viewer", "add_workspace_member"));
         assert!(!role_allows("viewer", "set_workspace_member_role"));

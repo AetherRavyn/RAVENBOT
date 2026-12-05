@@ -40,6 +40,7 @@
     ShieldCheck,
     Volume2,
     Monitor,
+    Plus,
     FolderOpen,
     FolderTree,
     KeyRound,
@@ -75,6 +76,27 @@
   // by the hard safety policy before they reach a card.
   type ApprovalModeId = "ask" | "auto" | "full";
   let approvalMode = $state<ApprovalModeId>("full");
+  // Per-tool permission rules (allow / ask / deny) matched against the tool
+  // name and its primary resource string. Deny wins first, then Ask, then
+  // Allow, regardless of list order — see the hint in the editor below.
+  type PermissionRuleEffectId = "allow" | "ask" | "deny";
+  interface PermissionRule {
+    tool: string;
+    pattern: string;
+    effect: PermissionRuleEffectId;
+  }
+  const PERM_RULES_MAX = 64;
+  let permissionRules = $state<PermissionRule[]>([]);
+
+  function addPermissionRule() {
+    if (permissionRules.length >= PERM_RULES_MAX) return;
+    permissionRules = [...permissionRules, { tool: "", pattern: "", effect: "allow" }];
+  }
+
+  function removePermissionRule(index: number) {
+    permissionRules = permissionRules.filter((_, i) => i !== index);
+  }
+
   let fallbackProvider = $state("");
   let maxToolRounds = $state(12);
   // Voice & auto-read (per-bot TTS voice)
@@ -548,6 +570,14 @@
         fallback_model: null,
         max_tool_rounds: maxToolRounds || null,
         sandbox_tier: sandboxTier,
+        permission_rules: permissionRules
+          .slice(0, PERM_RULES_MAX)
+          .map((rule) => ({
+            tool: rule.tool.trim(),
+            pattern: rule.pattern.trim(),
+            effect: rule.effect,
+          }))
+          .filter((rule) => rule.tool.length > 0),
         voice_id: voiceId === "default" ? null : voiceId,
         auto_read: autoRead,
         hosted_web_search: hostedSearchSupported && hostedSearch,
@@ -644,7 +674,7 @@
     JSON.stringify({
       name, description, avatarUrl, avatarStyle,
       modelProvider, modelId, temperature, maxTokens,
-      customPrompt, isOrchestrator, approvalMode,
+      customPrompt, isOrchestrator, approvalMode, permissionRules,
       fallbackProvider, maxToolRounds, sandboxTier,
       voiceId, autoRead, hostedSearch, hostControl, workingFolder,
       engine, cliKind, cliCommand, cliArgs, cliWorkingDir, cliTimeoutSecs, cliTrustedHost, cliEnv, cliEnvText,
@@ -680,6 +710,20 @@
       fallbackProvider = bot.config?.fallback_provider || "";
       maxToolRounds = bot.config?.max_tool_rounds || 20;
       sandboxTier = bot.config?.sandbox_tier || "OsLevel";
+      // Build locally and assign once — reading `permissionRules` back inside
+      // this effect would make it depend on the state it writes (the loop
+      // documented below for capabilityToggles).
+      const storedRules: any[] = Array.isArray(bot.config?.permission_rules)
+        ? bot.config.permission_rules
+        : [];
+      permissionRules = storedRules.slice(0, PERM_RULES_MAX).map((rule: any) => ({
+        tool: typeof rule?.tool === "string" ? rule.tool : "",
+        pattern: typeof rule?.pattern === "string" ? rule.pattern : "",
+        effect:
+          rule?.effect === "ask" || rule?.effect === "deny" || rule?.effect === "allow"
+            ? rule.effect
+            : "allow",
+      }));
       voiceId = bot.config?.voice_id || "default";
       autoRead = Boolean(bot.config?.auto_read);
       hostControl = Boolean(bot.config?.host_control);
@@ -1455,6 +1499,84 @@
                   <span>{sandboxReport.note}</span>
                 </div>
               {/if}
+            </div>
+
+            <!-- Permission rules: per-tool allow / ask / deny patterns -->
+            <div class="p-3.5 rounded-2xl border border-[var(--hairline)] bg-[var(--surface-1)]/80 space-y-2.5">
+              <div class="flex items-center justify-between">
+                <div class="flex items-center gap-1.5 font-bold text-xs text-[var(--text-primary)]">
+                  <ShieldCheck class="size-3.5 text-[var(--brand-text)]" />
+                  {t("bot.permRulesTitle")}
+                </div>
+                <span class="text-[11px] font-mono text-[var(--text-muted)]">{permissionRules.length}/{PERM_RULES_MAX}</span>
+              </div>
+              <p class="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                {t("bot.permRulesHint")}
+              </p>
+
+              {#if permissionRules.length}
+                <div class="space-y-2">
+                  {#each permissionRules as rule, i (i)}
+                    <div class="flex items-end gap-2">
+                      <div class="flex-1 min-w-0 space-y-1">
+                        <Label for={`perm-rule-tool-${i}`} class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("bot.permRulesTool")}</Label>
+                        <Input
+                          id={`perm-rule-tool-${i}`}
+                          bind:value={rule.tool}
+                          placeholder={t("bot.permRulesToolPh")}
+                          class="h-8 text-xs font-mono bg-[var(--surface-2)] border-[var(--hairline)]"
+                        />
+                      </div>
+                      <div class="flex-1 min-w-0 space-y-1">
+                        <Label for={`perm-rule-pattern-${i}`} class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("bot.permRulesPattern")}</Label>
+                        <Input
+                          id={`perm-rule-pattern-${i}`}
+                          bind:value={rule.pattern}
+                          placeholder={t("bot.permRulesPatternPh")}
+                          class="h-8 text-xs font-mono bg-[var(--surface-2)] border-[var(--hairline)]"
+                        />
+                      </div>
+                      <div class="w-28 shrink-0 space-y-1">
+                        <Label for={`perm-rule-effect-${i}`} class="text-[11px] font-bold text-[var(--text-tertiary)]">{t("bot.permRulesEffect")}</Label>
+                        <SimpleSelect
+                          id={`perm-rule-effect-${i}`}
+                          ariaLabel={t("bot.permRulesEffect")}
+                          value={rule.effect}
+                          options={[
+                            { value: "allow", label: t("bot.permRulesAllow") },
+                            { value: "ask", label: t("bot.permRulesAsk") },
+                            { value: "deny", label: t("bot.permRulesDeny") },
+                          ]}
+                          onValueChange={(v) => (rule.effect = v as PermissionRuleEffectId)}
+                          class="h-8"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        class="h-8 shrink-0 gap-1.5 border-[var(--hairline)]"
+                        aria-label={t("bot.permRulesRemove")}
+                        title={t("bot.permRulesRemove")}
+                        onclick={() => removePermissionRule(i)}
+                      >
+                        <Trash2 class="size-3.5" />
+                      </Button>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                class="h-8 gap-1.5 border-[var(--hairline)]"
+                disabled={permissionRules.length >= PERM_RULES_MAX}
+                onclick={addPermissionRule}
+              >
+                <Plus class="size-3.5" /> {t("bot.permRulesAdd")}
+              </Button>
             </div>
           </div>
         {:else if activeTab === "prompt"}

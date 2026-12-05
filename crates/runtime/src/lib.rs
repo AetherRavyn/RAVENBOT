@@ -566,6 +566,50 @@ fn resolve_permission_gate(
     }
 }
 
+/// Find a `Deny` permission rule matching a CLI-agent invocation.
+///
+/// The CLI path has no native tool call, so a rule is matched against
+/// several tool candidates for the same invocation: `"cli_agent"`, the
+/// CLI kind id (e.g. `"opencode"`, `"custom"`), the resolved program
+/// string, and that program's file name. [`PermissionRule::matches`]
+/// already treats a rule tool of `"*"` as matching every candidate
+/// (and the pattern half is empty = match-all, trailing `*` = prefix,
+/// otherwise substring). The resource is the user's prompt text (the
+/// last user message), not the enveloped prompt built for the
+/// subprocess, so prefix patterns anchor on what the user actually
+/// asked rather than on the runtime's preamble.
+///
+/// MVP scope, deliberately narrow: only `Deny` blocks here. `Ask`
+/// rules do NOT block (or park for approval) CLI runs — interactive
+/// Ask for CLI startup needs the approval-broker/parking machinery
+/// that lives in the native tool loop, which is a follow-up;
+/// silently treating Ask as Deny would lie about why a run stopped.
+/// `Allow` rules likewise have no effect on this path beyond
+/// deny-first precedence: any matching `Deny` wins over any matching
+/// `Ask`/`Allow`, in any rule order, mirroring
+/// [`permission_rule_effect`].
+fn cli_permission_denied(
+    bot: &ravenbot_core::Bot,
+    kind: &str,
+    program: &str,
+    resource: &str,
+) -> Option<ravenbot_core::PermissionRule> {
+    let program_file_name = std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    bot.config
+        .permission_rules
+        .iter()
+        .find(|rule| {
+            rule.effect == ravenbot_core::PermissionRuleEffect::Deny
+                && ["cli_agent", kind, program, program_file_name]
+                    .iter()
+                    .any(|candidate| !candidate.is_empty() && rule.matches(candidate, resource))
+        })
+        .cloned()
+}
+
 /// High-risk tools that remain normal autonomous office work. Anything not
 /// named here fails closed to a critical card; a connector/plugin cannot become
 /// silently autonomous merely by reporting `SkillRisk::High`.
@@ -7269,12 +7313,90 @@ impl Runtime {
             last_user = last_user,
         );
 
+        let program = cfg.resolved_command();
+
+        // Permission rules (`bot.config.permission_rules`) gate CLI
+        // startup here, after the prompt is built and before any
+        // process is spawned — previously this path was ungated while
+        // native tool calls were deny-first gated.
+        //
+        // MVP scope is Deny-only, via `cli_permission_denied`: a
+        // matching Deny rule (tool `"*"`, `"cli_agent"`, the kind id,
+        // or the program) against the user's prompt text refuses the
+        // run. Ask rules deliberately do NOT block or park here —
+        // interactive Ask for CLI startup needs the approval-broker
+        // machinery that lives in the native tool loop and is a
+        // follow-up; silently treating Ask as Deny would lie about why
+        // the run stopped. Allow rules likewise have no effect beyond
+        // deny-first precedence (a Deny still wins).
+        //
+        // Surfacing mirrors the other CLI failures below (timeout,
+        // non-zero exit): persist an assistant message explaining the
+        // rule, audit the block, complete the run as Failure, persist
+        // it, and return Err(TaskFailed). The `execute_run` wrapper
+        // sees the run already terminal (Failed) and therefore does
+        // not re-finalize it, then propagates the Err — exactly as
+        // those exits behave. (Native blocked tools instead feed the
+        // reason back to the model and the run continues; a CLI
+        // invocation has no model loop to continue in, so a denied
+        // startup fails the run.)
+        if let Some(rule) = cli_permission_denied(bot, cfg.kind.as_str(), &program, &last_user) {
+            let blocked_reason = format!(
+                "permission rule denied cli_agent (rule tool {:?}, pattern {:?}): \
+                 kind {:?} program {:?} is denied by this bot's permission rules; \
+                 the CLI agent was not started.",
+                rule.tool,
+                rule.pattern,
+                cfg.kind.as_str(),
+                program
+            );
+            let msg = ravenbot_core::Message::assistant_from_bot(
+                run.thread_id,
+                bot.id,
+                bot.name.clone(),
+                blocked_reason.clone(),
+            );
+            ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await?;
+            // Audit like the normal CLI completion below, marked
+            // blocked. Never log the prompt/resource text or env
+            // values here (same invariant as the post-exit audit): the
+            // rule's tool/pattern are bot config, not user input.
+            let _ = self
+                .audit_logger
+                .log_tool_call(
+                    bot.id,
+                    Some(run.id),
+                    Some(run.thread_id),
+                    "cli_agent",
+                    serde_json::json!({
+                        "kind": cfg.kind.as_str(),
+                        "program": program,
+                        "cwd": cwd.display().to_string(),
+                        "blocked": true,
+                        "effect": "deny",
+                        "rule_tool": rule.tool.as_str(),
+                        "rule_pattern": rule.pattern.as_str(),
+                        "reason": blocked_reason.as_str(),
+                    }),
+                )
+                .await;
+            run.complete(RunOutcome::Failure {
+                error: blocked_reason.clone(),
+            });
+            ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
+            self.emit(StreamEvent::Status {
+                bot_id: bot.id,
+                thread_id: run.thread_id,
+                state: "done".to_string(),
+            });
+            return Err(RuntimeError::TaskFailed(blocked_reason));
+        }
+
         self.emit(StreamEvent::Status {
             bot_id: bot.id,
             thread_id: run.thread_id,
             state: "running_tool".to_string(),
         });
-        let program = cfg.resolved_command();
         let mut args = cfg.args.clone();
         match cfg.kind {
             CliAgentKind::OpenCode => {
@@ -19844,6 +19966,93 @@ mod approval_ladder_tests {
             ),
             PermissionGate::RunWithoutApproval,
             "the gate alone would allow; the hard check layered before it must win"
+        );
+    }
+
+    #[test]
+    fn permission_cli_denied_matches_tool_candidates_deny_only() {
+        fn bot_with(rules: Vec<PermissionRule>) -> ravenbot_core::Bot {
+            let mut bot = ravenbot_core::Bot::new("CLI Permission", "cli permission test");
+            bot.config.permission_rules = rules;
+            bot
+        }
+        let denied_tool = |bot: &ravenbot_core::Bot, kind: &str, program: &str, resource: &str| {
+            cli_permission_denied(bot, kind, program, resource).map(|rule| rule.tool)
+        };
+
+        // Wildcard tool + substring pattern against the prompt text.
+        let bot = bot_with(vec![permission_rule(
+            "*",
+            "secret",
+            PermissionRuleEffect::Deny,
+        )]);
+        assert_eq!(
+            denied_tool(&bot, "custom", "fake-cli.sh", "use the secret sauce"),
+            Some("*".to_string())
+        );
+        assert_eq!(
+            denied_tool(&bot, "custom", "fake-cli.sh", "hello"),
+            None,
+            "a non-matching pattern must not deny"
+        );
+
+        // Tool candidates: "cli_agent", the kind id, the exact program,
+        // and the program's file name.
+        for (tool, kind, program) in [
+            ("cli_agent", "opencode", "opencode"),
+            ("custom", "custom", "/tmp/fake-cli.sh"),
+            ("/tmp/fake-cli.sh", "custom", "/tmp/fake-cli.sh"),
+            ("fake-cli.sh", "custom", "/tmp/fake-cli.sh"),
+        ] {
+            let bot = bot_with(vec![permission_rule(tool, "", PermissionRuleEffect::Deny)]);
+            assert_eq!(
+                denied_tool(&bot, kind, program, "anything"),
+                Some(tool.to_string()),
+                "tool {tool:?} should match kind={kind:?} program={program:?}"
+            );
+        }
+        // A kind rule does not match a different kind.
+        let bot = bot_with(vec![permission_rule(
+            "opencode",
+            "",
+            PermissionRuleEffect::Deny,
+        )]);
+        assert_eq!(
+            denied_tool(&bot, "custom", "/tmp/fake-cli.sh", "anything"),
+            None
+        );
+
+        // Pattern semantics come from PermissionRule::matches: a
+        // trailing `*` anchors at the start of the user prompt text.
+        let bot = bot_with(vec![permission_rule(
+            "*",
+            "deploy*",
+            PermissionRuleEffect::Deny,
+        )]);
+        assert!(cli_permission_denied(&bot, "custom", "fake-cli.sh", "deploy now").is_some());
+        assert!(cli_permission_denied(&bot, "custom", "fake-cli.sh", "run deploy now").is_none());
+
+        // Deny beats Allow/Ask in any order (deny-first), while Ask or
+        // Allow alone never deny a CLI run in this MVP.
+        let deny = permission_rule("custom", "secret", PermissionRuleEffect::Deny);
+        let ask = permission_rule("cli_agent", "secret", PermissionRuleEffect::Ask);
+        let allow = permission_rule("*", "secret", PermissionRuleEffect::Allow);
+        for rules in [
+            vec![allow.clone(), ask.clone(), deny.clone()],
+            vec![deny.clone(), ask.clone(), allow.clone()],
+        ] {
+            let bot = bot_with(rules);
+            assert_eq!(
+                denied_tool(&bot, "custom", "fake-cli.sh", "the secret sauce"),
+                Some("custom".to_string()),
+                "a matching Deny must win over Ask/Allow regardless of order"
+            );
+        }
+        let bot = bot_with(vec![ask, allow]);
+        assert_eq!(
+            denied_tool(&bot, "custom", "fake-cli.sh", "the secret sauce"),
+            None,
+            "Ask/Allow alone must not block a CLI run (Ask parking is a follow-up)"
         );
     }
 

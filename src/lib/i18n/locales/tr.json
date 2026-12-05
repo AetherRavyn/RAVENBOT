@@ -202,7 +202,19 @@
     "deleteTitle": "“{{name}}” silinsin mi?",
     "deleteDesc": "Bu işlem; bu ajanı, hafıza yapılandırmalarını ve ilişkili tüm sohbet konuşmalarını kalıcı olarak siler.",
     "confirmDelete": "Silmeyi onayla",
-    "tabMemory": "Hafıza"
+    "tabMemory": "Hafıza",
+    "permRulesTitle": "İzin kuralları",
+    "permRulesHint": "Reddet önce gelir, sonra Sor, sonra İzin ver — sıra sonucu asla değiştirmez.",
+    "permRulesTool": "Araç",
+    "permRulesPattern": "Desen",
+    "permRulesEffect": "Etki",
+    "permRulesAllow": "İzin ver",
+    "permRulesAsk": "Sor",
+    "permRulesDeny": "Reddet",
+    "permRulesAdd": "Kural ekle",
+    "permRulesRemove": "Kuralı kaldır",
+    "permRulesToolPh": "shell_exec veya *",
+    "permRulesPatternPh": "önek* veya alt dize"
   },
   "imageGen": {
     "title": "Oluşturulan görsel",

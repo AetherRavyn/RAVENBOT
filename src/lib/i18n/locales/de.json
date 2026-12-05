@@ -202,7 +202,19 @@
     "blockedBy": "Blockiert — ein ausgestatteter Skill benötigt dies",
     "scopeLabel": "Umfang",
     "scopePh": "Durch Komma getrennt. / oder * bedeutet keine Einschränkung.",
-    "tabMemory": "Gedächtnis"
+    "tabMemory": "Gedächtnis",
+    "permRulesTitle": "Berechtigungsregeln",
+    "permRulesHint": "Ablehnen hat Vorrang, dann Fragen, dann Erlauben — die Reihenfolge ändert das Ergebnis nie.",
+    "permRulesTool": "Tool",
+    "permRulesPattern": "Muster",
+    "permRulesEffect": "Aktion",
+    "permRulesAllow": "Erlauben",
+    "permRulesAsk": "Fragen",
+    "permRulesDeny": "Ablehnen",
+    "permRulesAdd": "Regel hinzufügen",
+    "permRulesRemove": "Regel entfernen",
+    "permRulesToolPh": "shell_exec oder *",
+    "permRulesPatternPh": "Präfix* oder Teilstring"
   },
   "imageGen": {
     "title": "Generiertes Bild",

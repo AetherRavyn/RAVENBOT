@@ -202,7 +202,19 @@
     "deleteTitle": "Excluir \"{{name}}\"?",
     "deleteDesc": "Isso removerá permanentemente este agente, suas configurações de memória e todas as conversas associadas.",
     "confirmDelete": "Confirmar exclusão",
-    "tabMemory": "Memória"
+    "tabMemory": "Memória",
+    "permRulesTitle": "Regras de permissão",
+    "permRulesHint": "Negar tem precedência, depois Perguntar, depois Permitir — a ordem nunca muda o resultado.",
+    "permRulesTool": "Ferramenta",
+    "permRulesPattern": "Padrão",
+    "permRulesEffect": "Efeito",
+    "permRulesAllow": "Permitir",
+    "permRulesAsk": "Perguntar",
+    "permRulesDeny": "Negar",
+    "permRulesAdd": "Adicionar regra",
+    "permRulesRemove": "Remover regra",
+    "permRulesToolPh": "shell_exec ou *",
+    "permRulesPatternPh": "prefixo* ou subcadeia"
   },
   "imageGen": {
     "title": "Imagem gerada",

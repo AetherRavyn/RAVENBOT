@@ -1533,13 +1533,6 @@ fn browser_dock_navigate_tab(
 }
 
 #[tauri::command]
-fn browser_dock_navigate(app: tauri::AppHandle, url: String) -> Result<serde_json::Value, String> {
-    let tab_id =
-        browser_active_tab_id().ok_or_else(|| "The browser dock is not open.".to_string())?;
-    browser_dock_navigate_tab(&app, &tab_id, &url)
-}
-
-#[tauri::command]
 fn browser_dock_back(app: tauri::AppHandle) -> Result<(), String> {
     let view =
         browser_active_view(&app).ok_or_else(|| "The browser dock is not open.".to_string())?;
@@ -1584,43 +1577,6 @@ fn browser_dock_hide(app: tauri::AppHandle) -> Result<(), String> {
         .visible = false;
     let _ = app.emit("browser-dock:closed", serde_json::json!({}));
     Ok(())
-}
-
-#[tauri::command]
-fn browser_dock_destroy(app: tauri::AppHandle) -> Result<(), String> {
-    cancel_demo_recording_for_tab(&app, None);
-    let tab_ids = {
-        let meta = browser_dock_meta()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        meta.tabs
-            .iter()
-            .map(|tab| tab.id.clone())
-            .collect::<Vec<_>>()
-    };
-    for id in tab_ids {
-        if let Some(view) = browser_tab_view(&app, &id) {
-            let _ = view.close();
-        }
-    }
-    set_browser_dock_takeover(false);
-    {
-        let mut meta = browser_dock_meta()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        meta.visible = false;
-        meta.active_tab = None;
-        meta.tabs.clear();
-        let directory = browser_profile_dir(&meta.profile);
-        let _ = std::fs::remove_file(browser_tab_session_path(&directory));
-    }
-    let _ = app.emit("browser-dock:closed", serde_json::json!({}));
-    Ok(())
-}
-
-#[tauri::command]
-fn browser_dock_state(app: tauri::AppHandle) -> serde_json::Value {
-    browser_dock_status(&app)
 }
 
 // ── Versioned local skills ────────────────────────────────────────────────
@@ -4774,11 +4730,6 @@ fn send_attention_notification(
         .map_err(|error| format!("Could not show the notification: {error}"))
 }
 
-#[tauri::command]
-fn browser_dock_takeover() -> bool {
-    browser_dock_takeover_enabled()
-}
-
 /// Pause or resume agent control of the real desktop. Browser takeover is a
 /// separate surface so a user can drive one without releasing the other.
 #[tauri::command]
@@ -4829,13 +4780,6 @@ fn browser_dock_set_takeover(app: tauri::AppHandle, taken: bool) -> Result<bool,
         }
     }
     Ok(taken)
-}
-
-#[tauri::command]
-fn browser_dock_focus(app: tauri::AppHandle) -> Result<(), String> {
-    let view =
-        browser_active_view(&app).ok_or_else(|| "The browser dock is not open.".to_string())?;
-    view.set_focus().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -7416,16 +7360,6 @@ async fn import_bot_bundle(
     manager.import_from_json(&bundle_json).await
 }
 
-#[tauri::command]
-async fn import_bot_bundle_from_file(
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<Uuid, String> {
-    ensure_owner(&state.role, "import bot bundles")?;
-    let manager = ravenbot_sync::bundle::BundleManager::open(state.db.pool().clone()).await?;
-    manager.import_from_file(&path).await
-}
-
 // ---- Job library ----
 
 /// The shipped catalog. Only 30 small rows, so the front end can filter and
@@ -7492,15 +7426,6 @@ async fn create_routine(
     ensure_owner(&state.role, "create routines")?;
     let manager = ravenbot_scheduler::routine::RoutineManager::new(state.db.pool().clone());
     manager.create(bot_id, &name, &schedule, &instruction).await
-}
-
-#[tauri::command]
-async fn get_routine(
-    state: State<'_, AppState>,
-    routine_id: Uuid,
-) -> Result<Option<ravenbot_core::Routine>, String> {
-    let manager = ravenbot_scheduler::routine::RoutineManager::new(state.db.pool().clone());
-    manager.get(routine_id).await
 }
 
 #[tauri::command]
@@ -8396,16 +8321,6 @@ async fn channel_task_action(
         }),
     );
     Ok(task)
-}
-
-#[tauri::command]
-async fn list_channel_task_events(
-    state: State<'_, AppState>,
-    task_id: Uuid,
-) -> Result<Vec<ravenbot_core::ChannelTaskEvent>, String> {
-    ravenbot_db::queries::ChannelTaskQueries::events(state.db.pool(), task_id)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 /// Resolve which bot should answer in a channel under `lead` rules.
@@ -9459,23 +9374,6 @@ async fn set_provider_api_key(
     Ok(())
 }
 
-/// Backwards compatibility setter
-#[tauri::command]
-async fn set_api_key(
-    state: State<'_, AppState>,
-    provider: String,
-    api_key: String,
-) -> Result<(), String> {
-    set_provider_api_key(state, provider, api_key).await
-}
-
-/// Backwards compatibility check
-#[tauri::command]
-async fn check_api_key(state: State<'_, AppState>, provider: String) -> Result<bool, String> {
-    let manager = state.runtime.provider_manager().lock().await;
-    Ok(manager.has_key(&provider))
-}
-
 /// Get list of configured provider IDs
 #[tauri::command]
 async fn get_configured_providers(state: State<'_, AppState>) -> Result<Vec<String>, String> {
@@ -9785,50 +9683,6 @@ async fn test_custom_provider(state: State<'_, AppState>, id: String) -> Result<
     Ok(response.content.unwrap_or_default())
 }
 
-/// Set (or clear, with an empty string) a built-in provider's base URL override
-#[tauri::command]
-async fn set_provider_base_url(
-    state: State<'_, AppState>,
-    provider: String,
-    base_url: String,
-) -> Result<(), String> {
-    let p = provider.trim().to_lowercase();
-    if p.is_empty() {
-        return Err("Provider is required".to_string());
-    }
-    let trimmed = if base_url.trim().is_empty() {
-        String::new()
-    } else {
-        validate_http_base_url(&base_url)?
-    };
-    ravenbot_db::queries::ProviderBaseUrlQueries::set(state.db.pool(), &p, &trimmed)
-        .await
-        .map_err(|e| e.to_string())?;
-    {
-        let mut manager = state.runtime.provider_manager().lock().await;
-        manager.set_base_url(&p, trimmed);
-    }
-    state.model_discovery.clear_cache(Some(&p)).await;
-    Ok(())
-}
-
-/// Current base URL override for a provider ("" = compiled-in default)
-#[tauri::command]
-async fn get_provider_base_url(
-    state: State<'_, AppState>,
-    provider: String,
-) -> Result<String, String> {
-    let p = provider.trim().to_lowercase();
-    if let Some(u) = ravenbot_db::queries::ProviderBaseUrlQueries::get(state.db.pool(), &p)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(u);
-    }
-    let manager = state.runtime.provider_manager().lock().await;
-    Ok(manager.get_base_url(&p).unwrap_or_default().to_string())
-}
-
 /// Probe a CLI agent executable by running it with `--version`.
 ///
 /// Bounded probe: 5s timeout (the child is killed on drop), a cleared
@@ -9985,18 +9839,6 @@ async fn set_approval_mode(
     Ok(mode_val)
 }
 
-/// Get approval mode for a bot
-#[tauri::command]
-async fn get_approval_mode(state: State<'_, AppState>, bot_id: Uuid) -> Result<String, String> {
-    let row = sqlx::query_as::<_, (Option<String>,)>("SELECT approval_mode FROM bots WHERE id = ?")
-        .bind(bot_id.to_string())
-        .fetch_optional(state.db.pool())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(row.and_then(|r| r.0).unwrap_or_else(|| "ask".to_string()))
-}
-
 /// Pending approval requests for a thread (inline Allow/Deny cards).
 #[tauri::command]
 async fn list_pending_approvals(
@@ -10077,33 +9919,6 @@ async fn list_bot_todos(
         .into_iter()
         .map(|(id, task, done)| serde_json::json!({ "id": id, "task": task, "done": done != 0 }))
         .collect())
-}
-
-/// Persist the office board snapshot for a room thread so the kanban/DAG
-/// survives room re-opens and app restarts. Stored as one JSON value in
-/// `app_settings` keyed by thread (rooms are few; upsert keeps one row each).
-#[tauri::command]
-async fn save_office_board(
-    state: State<'_, AppState>,
-    thread_id: Uuid,
-    goal: String,
-    nodes: serde_json::Value,
-) -> Result<(), String> {
-    if !nodes.is_array() {
-        return Err("nodes must be an array".to_string());
-    }
-    let payload = serde_json::json!({ "goal": goal, "nodes": nodes });
-    let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    if encoded.len() > 64 * 1024 {
-        return Err("board snapshot too large".to_string());
-    }
-    ravenbot_db::queries::AppSettingsQueries::set(
-        state.db.pool(),
-        &format!("office_board:{}", thread_id),
-        &encoded,
-    )
-    .await
-    .map_err(|e| e.to_string())
 }
 
 /// Last persisted office board for a room thread, if any. The payload gains
@@ -10402,15 +10217,6 @@ async fn capture_desktop_window(window_id: u64) -> Result<ScreenCapture, String>
 pub struct InputBackendInfo {
     pub available: bool,
     pub summary: String,
-}
-
-#[tauri::command]
-async fn get_input_backend() -> Result<InputBackendInfo, String> {
-    let injector = ravenbot_vision::InputInjector::detect();
-    Ok(InputBackendInfo {
-        available: injector.is_available(),
-        summary: injector.backend_summary(),
-    })
 }
 
 /// Run the owner's configured STT engine over audio bytes.
@@ -11726,13 +11532,6 @@ fn write_workspace_file_impl(
     }))
 }
 
-/// A one-line description of a workspace, for a header.
-#[tauri::command]
-async fn summarize_workspace(path: String) -> Result<String, String> {
-    let root = ravenbot_core::expand_home(path.trim());
-    Ok(ravenbot_runtime::tree::summarize(&root))
-}
-
 /// The folder an agent works in when nothing else is set.
 ///
 /// Without this, "inherits the office workspace" is not a thing the user can
@@ -12341,20 +12140,6 @@ async fn list_workflow_versions(
 }
 
 #[tauri::command]
-async fn get_workflow_version(
-    state: State<'_, AppState>,
-    workflow_id: String,
-    version: i64,
-) -> Result<Option<ravenbot_db::queries::WorkflowVersionRecord>, String> {
-    let workflow_id = Uuid::parse_str(workflow_id.trim())
-        .map_err(|_| "The workflow id is not valid.".to_string())?
-        .to_string();
-    ravenbot_db::queries::WorkflowQueries::get_version(state.db.pool(), &workflow_id, version)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
 async fn get_workflow(
     state: State<'_, AppState>,
     workflow_id: String,
@@ -12514,61 +12299,6 @@ async fn finish_workflow_run(
         return Err("That workflow run is no longer running.".to_string());
     }
     Ok(())
-}
-
-#[tauri::command]
-async fn record_workflow_run(
-    state: State<'_, AppState>,
-    workflow_id: String,
-    workflow_version: i64,
-    thread_id: Option<String>,
-    goal: String,
-    state_name: String,
-    detail: Option<String>,
-) -> Result<String, String> {
-    let workflow_id = Uuid::parse_str(workflow_id.trim())
-        .map_err(|_| "The workflow id is not valid.".to_string())?
-        .to_string();
-    let state_name = state_name.trim().to_lowercase();
-    if !matches!(state_name.as_str(), "completed" | "failed" | "cancelled") {
-        return Err("Workflow run state must be completed, failed, or cancelled.".to_string());
-    }
-    let goal = goal.trim();
-    if goal.is_empty() || goal.chars().count() > 4000 {
-        return Err("The workflow run goal is invalid.".to_string());
-    }
-    let thread_id = match thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(value) => Some(
-            Uuid::parse_str(value)
-                .map_err(|_| "The workflow run thread id is invalid.".to_string())?
-                .to_string(),
-        ),
-        None => None,
-    };
-    ravenbot_db::queries::WorkflowQueries::get_version(
-        state.db.pool(),
-        &workflow_id,
-        workflow_version,
-    )
-    .await
-    .map_err(|error| error.to_string())?
-    .ok_or_else(|| "That workflow version no longer exists.".to_string())?;
-    let detail = detail.map(|value| value.chars().take(2000).collect::<String>());
-    ravenbot_db::queries::WorkflowQueries::record_run(
-        state.db.pool(),
-        &workflow_id,
-        workflow_version,
-        thread_id.as_deref(),
-        goal,
-        &state_name,
-        detail.as_deref(),
-    )
-    .await
-    .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -15034,16 +14764,6 @@ async fn list_chatrooms(state: State<'_, AppState>) -> Result<Vec<ChatRoom>, Str
 }
 
 #[tauri::command]
-async fn get_chatroom(
-    state: State<'_, AppState>,
-    chatroom_id: Uuid,
-) -> Result<Option<ChatRoom>, String> {
-    ravenbot_db::queries::ChatRoomQueries::get(state.db.pool(), chatroom_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn add_member_to_chatroom(
     state: State<'_, AppState>,
     chatroom_id: Uuid,
@@ -16385,23 +16105,6 @@ async fn list_office_memories(
         .await?
         .into_iter()
         .map(memory_view_from_office)
-        .collect())
-}
-
-#[tauri::command]
-async fn search_office_memories(
-    state: State<'_, AppState>,
-    chatroom_id: Uuid,
-    query: String,
-) -> Result<Vec<(MemoryView, f32)>, String> {
-    require_office(state.db.pool(), chatroom_id).await?;
-    Ok(state
-        .runtime
-        .office_memory()
-        .retrieve(chatroom_id, &query, 10, 0.3)
-        .await?
-        .into_iter()
-        .map(|(memory, score)| (memory_view_from_office(memory), score))
         .collect())
 }
 
@@ -24887,40 +24590,6 @@ async fn revoke_remote_scim_token(state: State<'_, AppState>) -> Result<RemoteSt
 }
 
 #[tauri::command]
-async fn start_remote_access(state: State<'_, AppState>) -> Result<RemoteStatus, String> {
-    save_remote_settings(
-        state.db.pool(),
-        true,
-        &remote_config_from_settings(state.db.pool()).await,
-    )
-    .await?;
-    match start_remote_listener(&state).await {
-        Ok(status) => Ok(status),
-        Err(error) => {
-            save_remote_settings(
-                state.db.pool(),
-                false,
-                &remote_config_from_settings(state.db.pool()).await,
-            )
-            .await?;
-            Err(error)
-        }
-    }
-}
-
-#[tauri::command]
-async fn stop_remote_access(state: State<'_, AppState>) -> Result<RemoteStatus, String> {
-    stop_remote_listener(&state).await;
-    save_remote_settings(
-        state.db.pool(),
-        false,
-        &remote_config_from_settings(state.db.pool()).await,
-    )
-    .await?;
-    remote_status(&state).await
-}
-
-#[tauri::command]
 async fn create_remote_pairing(
     state: State<'_, AppState>,
     role: String,
@@ -24937,15 +24606,6 @@ async fn create_remote_pairing(
         "role": pairing.role,
         "expires_at": pairing.expires_at,
     }))
-}
-
-#[tauri::command]
-async fn list_remote_devices(
-    state: State<'_, AppState>,
-) -> Result<Vec<ravenbot_db::queries::RemoteDevice>, String> {
-    ravenbot_db::queries::RemoteAccessQueries::list_devices(state.db.pool())
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -25039,15 +24699,6 @@ async fn create_telegram_pairing(
         .ok_or_else(|| "Choose the agent a paired chat should talk to.".to_string())?,
     };
     telegram::create_pairing(&state.db, bot_id, std::time::Duration::from_secs(300)).await
-}
-
-#[tauri::command]
-async fn list_telegram_links(
-    state: State<'_, AppState>,
-) -> Result<Vec<ravenbot_db::queries::TelegramLink>, String> {
-    ravenbot_db::queries::TelegramQueries::list_links(state.db.pool())
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -25155,15 +24806,6 @@ async fn create_slack_pairing(
 }
 
 #[tauri::command]
-async fn list_slack_links(
-    state: State<'_, AppState>,
-) -> Result<Vec<ravenbot_db::queries::SlackLink>, String> {
-    ravenbot_db::queries::SlackQueries::list_links(state.db.pool())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
 async fn unlink_slack_channel(
     state: State<'_, AppState>,
     channel_id: String,
@@ -25254,15 +24896,6 @@ async fn create_discord_pairing(
         }
     };
     discord::create_pairing(&state.db, bot_id, std::time::Duration::from_secs(300)).await
-}
-
-#[tauri::command]
-async fn list_discord_links(
-    state: State<'_, AppState>,
-) -> Result<Vec<ravenbot_db::queries::DiscordLink>, String> {
-    ravenbot_db::queries::DiscordQueries::list_links(state.db.pool())
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -25396,15 +25029,6 @@ async fn create_whatsapp_pairing(
 }
 
 #[tauri::command]
-async fn list_whatsapp_links(
-    state: State<'_, AppState>,
-) -> Result<Vec<ravenbot_db::queries::WhatsAppLink>, String> {
-    ravenbot_db::queries::WhatsAppQueries::list_links(state.db.pool())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
 async fn unlink_whatsapp_number(state: State<'_, AppState>, wa_id: String) -> Result<bool, String> {
     ravenbot_db::queries::WhatsAppQueries::unlink(state.db.pool(), &wa_id)
         .await
@@ -25522,15 +25146,6 @@ async fn create_teams_pairing(
 }
 
 #[tauri::command]
-async fn list_teams_links(
-    state: State<'_, AppState>,
-) -> Result<Vec<ravenbot_db::queries::TeamsLink>, String> {
-    ravenbot_db::queries::TeamsQueries::list_links(state.db.pool())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
 async fn unlink_teams_conversation(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -25553,16 +25168,6 @@ fn get_current_account(state: State<'_, AppState>) -> accounts::CurrentAccount {
         role: state.role.clone(),
         workspace_owner: state.workspace.is_owner,
     }
-}
-
-#[tauri::command]
-async fn get_run_actor(
-    state: State<'_, AppState>,
-    run_id: Uuid,
-) -> Result<Option<ravenbot_db::queries::RunActor>, String> {
-    ravenbot_db::queries::RunQueries::actor_for(state.db.pool(), run_id)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 /// Record a membership change in the audit ledger.
@@ -25636,46 +25241,6 @@ async fn set_workspace_member_role(
     )
     .await?;
     audit_workspace_membership(&state, &username, &role, "role_changed").await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn list_workspace_grants(
-    state: State<'_, AppState>,
-) -> Result<Vec<(String, String)>, String> {
-    if state.role != "owner" {
-        return Err("Only the workspace owner can manage grants.".to_string());
-    }
-    accounts::list_workspace_grants(&state.account_base, &state.workspace.username).await
-}
-
-#[tauri::command]
-async fn grant_workspace_access(
-    state: State<'_, AppState>,
-    username: String,
-    role: String,
-) -> Result<(), String> {
-    if state.role != "owner" {
-        return Err("Only the workspace owner can manage grants.".to_string());
-    }
-    let existed = accounts::list_workspace_grants(&state.account_base, &state.workspace.username)
-        .await?
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case(&username));
-    accounts::grant_workspace(
-        &state.account_base,
-        &state.workspace.username,
-        &username,
-        &role,
-    )
-    .await?;
-    audit_workspace_membership(
-        &state,
-        &username,
-        &role.trim().to_ascii_lowercase(),
-        if existed { "role_changed" } else { "added" },
-    )
-    .await;
     Ok(())
 }
 
@@ -25786,11 +25351,6 @@ fn show_attention_island(app: &tauri::AppHandle) -> tauri::Result<()> {
     .focused(false)
     .build()?;
     Ok(())
-}
-
-#[tauri::command]
-async fn show_attention_island_command(app: tauri::AppHandle) -> Result<(), String> {
-    show_attention_island(&app).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -26457,8 +26017,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         get_model_catalog,
         get_configured_providers,
         set_provider_api_key,
-        set_api_key,
-        check_api_key,
         fetch_provider_models,
         fetch_all_provider_models,
         get_ollama_url,
@@ -26477,40 +26035,31 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         import_thread_backdrop,
         clear_thread_backdrop,
         undo_thread_backdrop,
-        show_attention_island_command,
         get_telegram_status,
         set_telegram_config,
         create_telegram_pairing,
-        list_telegram_links,
         unlink_telegram_chat,
         get_slack_status,
         set_slack_config,
         create_slack_pairing,
-        list_slack_links,
         unlink_slack_channel,
         get_discord_status,
         set_discord_config,
         create_discord_pairing,
-        list_discord_links,
         unlink_discord_channel,
         get_whatsapp_status,
         set_whatsapp_config,
         create_whatsapp_pairing,
-        list_whatsapp_links,
         unlink_whatsapp_number,
         get_teams_status,
         set_teams_config,
         create_teams_pairing,
-        list_teams_links,
         unlink_teams_conversation,
         ravenbot_account_mode,
         get_current_account,
-        get_run_actor,
         list_workspace_members,
         add_workspace_member,
         set_workspace_member_role,
-        list_workspace_grants,
-        grant_workspace_access,
         revoke_workspace_access,
         logout_account,
         open_main_window,
@@ -26520,10 +26069,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         configure_remote_scim,
         create_remote_scim_token,
         revoke_remote_scim_token,
-        start_remote_access,
-        stop_remote_access,
         create_remote_pairing,
-        list_remote_devices,
         revoke_remote_device,
         get_allow_private_tool_network,
         set_allow_private_tool_network,
@@ -26531,19 +26077,15 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         upsert_custom_provider,
         delete_custom_provider,
         test_custom_provider,
-        set_provider_base_url,
-        get_provider_base_url,
         probe_cli_agent,
         probe_ollama,
         get_default_model,
         set_default_model,
         set_approval_mode,
-        get_approval_mode,
         list_pending_approvals,
         list_pending_approvals_for_bot,
         decide_approval,
         list_bot_todos,
-        save_office_board,
         get_office_board,
         list_pending_questions,
         list_pending_questions_for_bot,
@@ -26556,7 +26098,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         get_sandbox_report,
         computer_capabilities,
         browse_workspace,
-        summarize_workspace,
         default_workspace_for,
         list_projects,
         search_workspace_files,
@@ -26582,18 +26123,13 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         browser_dock_reorder_tabs,
         browser_dock_set_bounds,
         browser_dock_set_zoom,
-        browser_dock_navigate,
         browser_dock_back,
         browser_dock_forward,
         browser_dock_reload,
         browser_dock_hide,
-        browser_dock_destroy,
-        browser_dock_state,
         browser_dock_eval,
         browser_dock_user_eval,
-        browser_dock_takeover,
         browser_dock_set_takeover,
-        browser_dock_focus,
         browser_dock_record_start,
         browser_dock_record_status,
         browser_dock_record_stop,
@@ -26654,7 +26190,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         stop_bot_desktop,
         capture_screen,
         capture_desktop_window,
-        get_input_backend,
         transcribe_audio,
         transcribe_meeting_file,
         synthesize_speech,
@@ -26722,7 +26257,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         save_workflow,
         delete_workflow,
         list_workflow_versions,
-        get_workflow_version,
         get_workflow,
         enable_workflow_webhook,
         disable_workflow_webhook,
@@ -26733,7 +26267,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         claim_due_workflow,
         begin_workflow_run,
         finish_workflow_run,
-        record_workflow_run,
         list_workflow_runs,
         get_office_goal,
         update_office_goal,
@@ -26770,7 +26303,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         get_kill_switch_status,
         create_chatroom,
         list_chatrooms,
-        get_chatroom,
         add_member_to_chatroom,
         list_chatroom_members,
         get_chatroom_thread,
@@ -26837,7 +26369,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         update_office_memory,
         delete_office_memory,
         list_office_memories,
-        search_office_memories,
         list_bot_memories,
         add_bot_memory,
         update_bot_memory,
@@ -26860,11 +26391,9 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         list_agent_learnings,
         export_bot_bundle,
         import_bot_bundle,
-        import_bot_bundle_from_file,
         list_job_library,
         install_job,
         create_routine,
-        get_routine,
         list_routines,
         update_routine,
         delete_routine,
@@ -26892,7 +26421,6 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         create_channel_task,
         start_channel_task,
         channel_task_action,
-        list_channel_task_events,
     ];
     let effective_role = full_account.role.clone();
 

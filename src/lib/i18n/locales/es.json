@@ -202,7 +202,19 @@
     "blockedBy": "Bloqueado — una habilidad equipada necesita esto",
     "scopeLabel": "Alcance",
     "scopePh": "Separado por comas. / o * significa sin restricción.",
-    "tabMemory": "Memoria"
+    "tabMemory": "Memoria",
+    "permRulesTitle": "Reglas de permisos",
+    "permRulesHint": "Denegar tiene prioridad, luego Preguntar, luego Permitir: el orden nunca cambia el resultado.",
+    "permRulesTool": "Herramienta",
+    "permRulesPattern": "Patrón",
+    "permRulesEffect": "Efecto",
+    "permRulesAllow": "Permitir",
+    "permRulesAsk": "Preguntar",
+    "permRulesDeny": "Denegar",
+    "permRulesAdd": "Añadir regla",
+    "permRulesRemove": "Eliminar regla",
+    "permRulesToolPh": "shell_exec o *",
+    "permRulesPatternPh": "prefijo* o subcadena"
   },
   "imageGen": {
     "title": "Imagen generada",

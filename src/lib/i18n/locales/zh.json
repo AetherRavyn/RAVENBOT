@@ -202,7 +202,19 @@
     "blockedBy": "已阻止 — 已配备的技能需要此项",
     "scopeLabel": "范围",
     "scopePh": "以逗号分隔。/ 或 * 表示不限制。",
-    "tabMemory": "内存"
+    "tabMemory": "内存",
+    "permRulesTitle": "权限规则",
+    "permRulesHint": "拒绝优先，其次是询问，然后是允许——顺序不会改变结果。",
+    "permRulesTool": "工具",
+    "permRulesPattern": "模式",
+    "permRulesEffect": "效果",
+    "permRulesAllow": "允许",
+    "permRulesAsk": "询问",
+    "permRulesDeny": "拒绝",
+    "permRulesAdd": "添加规则",
+    "permRulesRemove": "删除规则",
+    "permRulesToolPh": "shell_exec 或 *",
+    "permRulesPatternPh": "前缀* 或子字符串"
   },
   "imageGen": {
     "title": "生成的图片",

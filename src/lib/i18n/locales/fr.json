@@ -202,7 +202,19 @@
     "blockedBy": "Bloqué — une compétence équipée en a besoin",
     "scopeLabel": "Portée",
     "scopePh": "Séparé par des virgules. / ou * signifie aucune restriction.",
-    "tabMemory": "Mémoire"
+    "tabMemory": "Mémoire",
+    "permRulesTitle": "Règles d’autorisation",
+    "permRulesHint": "Refuser prime, puis Demander, puis Autoriser — l’ordre ne change jamais le résultat.",
+    "permRulesTool": "Outil",
+    "permRulesPattern": "Motif",
+    "permRulesEffect": "Effet",
+    "permRulesAllow": "Autoriser",
+    "permRulesAsk": "Demander",
+    "permRulesDeny": "Refuser",
+    "permRulesAdd": "Ajouter une règle",
+    "permRulesRemove": "Supprimer la règle",
+    "permRulesToolPh": "shell_exec ou *",
+    "permRulesPatternPh": "préfixe* ou sous-chaîne"
   },
   "imageGen": {
     "title": "Image générée",
