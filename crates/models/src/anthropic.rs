@@ -11,6 +11,21 @@ use super::{
 
 const BASE_URL: &str = "https://api.anthropic.com/v1";
 
+/// Anthropic's `cache_control: {"type": "ephemeral"}` prompt-caching
+/// breakpoint type. The cached prefix (everything up to and including the
+/// block carrying it, in tools → system → messages order) is reusable for
+/// 5 minutes, refreshed on each hit.
+const CACHE_CONTROL_TYPE_EPHEMERAL: &str = "ephemeral";
+
+/// Anthropic rejects a request with more than 4 cache breakpoints. This
+/// provider ever emits at most 2 (below), so it stays well within the limit:
+/// one on the last system block and one on the last block of the last
+/// message. No breakpoint is placed on tool definitions: in the Messages
+/// API ordering the system breakpoint already caches the tools+system
+/// prefix, and the message breakpoint caches everything through the
+/// conversation history.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
 #[derive(Debug, Serialize)]
 struct ChatRequest {
     model: String,
@@ -20,7 +35,7 @@ struct ChatRequest {
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
-    system: Option<String>,
+    system: Option<SystemPrompt>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
     /// Extended thinking (visible chain-of-thought)
@@ -33,6 +48,32 @@ struct ThinkingConfig {
     #[serde(rename = "type")]
     thinking_type: &'static str,
     budget_tokens: u32,
+}
+
+/// The Messages `system` field accepts either a plain string or an array of
+/// text blocks. The string form is the pre-caching wire format and is kept
+/// verbatim whenever prompt caching is off (custom gateways); the block form
+/// is only used to carry a `cache_control` breakpoint on the last block.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum SystemPrompt {
+    Text(String),
+    Blocks(Vec<SystemBlock>),
+}
+
+#[derive(Debug, Serialize)]
+struct SystemBlock {
+    #[serde(rename = "type")]
+    block_type: &'static str,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    cache_type: &'static str,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -87,6 +128,10 @@ pub struct AnthropicProvider {
     base_url: Option<String>,
     /// Extra headers for gateways that require them (OpenCode Go's session id).
     headers: std::collections::HashMap<String, String>,
+    /// Prompt-cache breakpoints: `None` = default (official Anthropic
+    /// endpoint only), `Some(enabled)` = explicit caller choice. See
+    /// [`Self::with_prompt_cache`].
+    prompt_cache: Option<bool>,
 }
 
 impl AnthropicProvider {
@@ -97,6 +142,7 @@ impl AnthropicProvider {
             client: crate::http_client(),
             base_url: None,
             headers: std::collections::HashMap::new(),
+            prompt_cache: None,
         }
     }
 
@@ -121,25 +167,50 @@ impl AnthropicProvider {
         self
     }
 
+    /// Explicitly enable or opt out of Anthropic prompt-cache breakpoints
+    /// (`cache_control: {"type": "ephemeral"}` on the last system block and
+    /// the last message block).
+    ///
+    /// By default caching is on only for the official Anthropic endpoint.
+    /// This same provider type is reused behind custom `base_url`s — user
+    /// proxies/gateways, custom-provider specs, and non-Anthropic products
+    /// that speak the Messages wire format (e.g. OpenCode Go's Claude
+    /// route) — where a gateway may validate strictly, reject the unknown
+    /// block field, or simply not forward it. Those paths keep the exact
+    /// pre-caching wire format (plain-string `system`, string message
+    /// content) unless a caller that knows its gateway forwards
+    /// `cache_control` opts in here. OpenAI-compatible providers never
+    /// reach this code at all.
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.prompt_cache = Some(enabled);
+        self
+    }
+
+    fn prompt_cache_enabled(&self) -> bool {
+        self.prompt_cache
+            .unwrap_or_else(|| matches!(self.base_url.as_deref(), None | Some(BASE_URL)))
+    }
+
     fn base_url(&self) -> &str {
         self.base_url.as_deref().unwrap_or(BASE_URL)
     }
 
-    /// Shared send path for both non-streaming and streaming requests
-    async fn send_chat(
+    /// Build the Messages API request body. Split out of the send path so
+    /// the wire format (in particular prompt-cache breakpoint placement)
+    /// is unit-testable without a network round-trip.
+    fn build_request(
         &self,
         messages: &[Message],
         tools: &[ToolDefinition],
         temperature: f32,
         max_tokens: u32,
         stream: bool,
-        on_delta: Option<&DeltaCallback>,
         enable_reasoning: bool,
-    ) -> Result<ModelResponse, ModelError> {
-        let api_key = self
-            .api_key
-            .as_ref()
-            .ok_or_else(|| ModelError::Auth("Anthropic API key not configured".to_string()))?;
+    ) -> ChatRequest {
+        let prompt_cache = self.prompt_cache_enabled();
+        // At most two breakpoints are emitted below (system + last
+        // message), regardless of conversation length.
+        debug_assert!(2 <= MAX_CACHE_BREAKPOINTS);
 
         // Extract system message if present
         let system_message = messages
@@ -148,7 +219,7 @@ impl AnthropicProvider {
             .map(|m| m.content.clone());
 
         // Filter out system message from messages
-        let chat_messages: Vec<ChatMessage> = messages
+        let mut chat_messages: Vec<ChatMessage> = messages
             .iter()
             .filter(|m| m.role != "system")
             .map(|m| {
@@ -211,6 +282,10 @@ impl AnthropicProvider {
             })
             .collect();
 
+        if prompt_cache {
+            Self::apply_cache_breakpoint_to_last_message(&mut chat_messages);
+        }
+
         let tools_param = if tools.is_empty() {
             None
         } else {
@@ -226,7 +301,7 @@ impl AnthropicProvider {
             )
         };
 
-        let request = ChatRequest {
+        ChatRequest {
             model: self.model_id.clone(),
             messages: chat_messages,
             tools: tools_param,
@@ -238,7 +313,7 @@ impl AnthropicProvider {
             } else {
                 Some(temperature)
             },
-            system: system_message,
+            system: Self::system_prompt(system_message, prompt_cache),
             stream,
             thinking: if enable_reasoning {
                 // Budget must be strictly less than max_tokens; keep ~60%
@@ -250,7 +325,100 @@ impl AnthropicProvider {
             } else {
                 None
             },
+        }
+    }
+
+    /// Wire form of the system prompt. With caching on, the (single)
+    /// system text becomes one text block carrying the ephemeral
+    /// breakpoint — in tools → system → messages order that caches the
+    /// whole tools+system prefix. With caching off, or for empty system
+    /// text, the original plain-string form is preserved byte-for-byte.
+    fn system_prompt(system: Option<String>, prompt_cache: bool) -> Option<SystemPrompt> {
+        let text = system?;
+        if prompt_cache && !text.trim().is_empty() {
+            Some(SystemPrompt::Blocks(vec![SystemBlock {
+                block_type: "text",
+                text,
+                cache_control: Some(CacheControl {
+                    cache_type: CACHE_CONTROL_TYPE_EPHEMERAL,
+                }),
+            }]))
+        } else {
+            Some(SystemPrompt::Text(text))
+        }
+    }
+
+    /// Add the ephemeral breakpoint to the last block of the last message,
+    /// caching tools+system+conversation-history up to that point. Plain
+    /// string content is upgraded to a single text block (the only way to
+    /// attach `cache_control`); array content (tool calls/results, vision)
+    /// keeps its shape and only gains the field on its final block.
+    ///
+    /// No-ops on an empty conversation, empty text, or a final block that
+    /// already carries `cache_control` or is of a non-cacheable type.
+    fn apply_cache_breakpoint_to_last_message(messages: &mut [ChatMessage]) {
+        let Some(last) = messages.last_mut() else {
+            return;
         };
+        match &mut last.content {
+            serde_json::Value::String(text) => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                let text = text.clone();
+                last.content = serde_json::Value::Array(vec![serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                    "cache_control": {"type": CACHE_CONTROL_TYPE_EPHEMERAL},
+                })]);
+            }
+            serde_json::Value::Array(blocks) => {
+                let Some(block) = blocks.last_mut() else {
+                    return;
+                };
+                let block_type = block.get("type").and_then(|v| v.as_str());
+                let non_empty_text = block_type != Some("text")
+                    || block
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| !t.trim().is_empty());
+                let cacheable = matches!(
+                    block_type,
+                    Some("text" | "image" | "tool_use" | "tool_result")
+                ) && non_empty_text;
+                if cacheable && block.get("cache_control").is_none() {
+                    block["cache_control"] =
+                        serde_json::json!({"type": CACHE_CONTROL_TYPE_EPHEMERAL});
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Shared send path for both non-streaming and streaming requests
+    async fn send_chat(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        temperature: f32,
+        max_tokens: u32,
+        stream: bool,
+        on_delta: Option<&DeltaCallback>,
+        enable_reasoning: bool,
+    ) -> Result<ModelResponse, ModelError> {
+        let api_key = self
+            .api_key
+            .as_ref()
+            .ok_or_else(|| ModelError::Auth("Anthropic API key not configured".to_string()))?;
+
+        let request = self.build_request(
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            stream,
+            enable_reasoning,
+        );
 
         let mut builder = self
             .client
@@ -548,5 +716,208 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].snippet.as_deref(), Some("Relevant passage"));
         assert_eq!(sources[0].provider.as_deref(), Some("anthropic"));
+    }
+
+    fn request_wire(
+        provider: &AnthropicProvider,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> serde_json::Value {
+        let request = provider.build_request(messages, tools, 0.0, 1024, false, false);
+        serde_json::to_value(&request).unwrap()
+    }
+
+    fn count_cache_controls(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.contains_key("cache_control") as usize
+                    + map.values().map(count_cache_controls).sum::<usize>()
+            }
+            serde_json::Value::Array(items) => items.iter().map(count_cache_controls).sum(),
+            _ => 0,
+        }
+    }
+
+    fn sample_tools() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            name: "lookup".to_string(),
+            description: "Look something up".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+            }),
+        }]
+    }
+
+    fn sample_messages() -> Vec<Message> {
+        vec![
+            Message::text("system", "You are a careful assistant."),
+            Message::text("user", "first question"),
+            Message::text("assistant", "first answer"),
+            Message::text("user", "latest question"),
+        ]
+    }
+
+    #[test]
+    fn prompt_cache_breakpoints_on_system_and_last_message_only() {
+        let provider = AnthropicProvider::new(Some("k".into()));
+        let wire = request_wire(&provider, &sample_messages(), &sample_tools());
+
+        // System: block form carrying the ephemeral breakpoint. In
+        // tools -> system -> messages order this caches the tools+system
+        // prefix, so tool definitions need no breakpoint of their own.
+        assert_eq!(
+            wire["system"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "You are a careful assistant.",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+        assert!(wire["tools"][0].get("cache_control").is_none());
+
+        // Last message: upgraded to a text block carrying the breakpoint.
+        assert_eq!(
+            wire["messages"][2]["content"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "latest question",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+        // Earlier history is untouched (still plain strings).
+        assert_eq!(wire["messages"][0]["content"], "first question");
+        assert_eq!(wire["messages"][1]["content"], "first answer");
+
+        assert_eq!(count_cache_controls(&wire), 2);
+        assert!(count_cache_controls(&wire) <= MAX_CACHE_BREAKPOINTS);
+    }
+
+    #[test]
+    fn prompt_cache_breakpoint_count_respects_limit_on_long_history() {
+        let provider = AnthropicProvider::new(Some("k".into()));
+        let mut messages = vec![Message::text("system", "system prompt")];
+        for i in 0..50 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            messages.push(Message::text(role, format!("message {i}")));
+        }
+        let wire = request_wire(&provider, &messages, &sample_tools());
+        assert_eq!(count_cache_controls(&wire), 2);
+        assert!(count_cache_controls(&wire) <= MAX_CACHE_BREAKPOINTS);
+    }
+
+    #[test]
+    fn prompt_cache_disabled_for_custom_base_url_gateway_by_default() {
+        // Anthropic-compatible gateways/proxies (custom base_url) keep the
+        // exact pre-caching wire format: plain-string system, string
+        // message content, no cache_control anywhere.
+        let provider = AnthropicProvider::new(Some("k".into()))
+            .with_base_url("https://gateway.example.com/v1");
+        let wire = request_wire(&provider, &sample_messages(), &sample_tools());
+
+        assert_eq!(wire["system"], "You are a careful assistant.");
+        assert_eq!(wire["messages"][2]["content"], "latest question");
+        assert_eq!(count_cache_controls(&wire), 0);
+    }
+
+    #[test]
+    fn prompt_cache_explicit_opt_in_out_overrides_endpoint_default() {
+        let gateway = AnthropicProvider::new(Some("k".into()))
+            .with_base_url("https://gateway.example.com/v1")
+            .with_prompt_cache(true);
+        let wire = request_wire(&gateway, &sample_messages(), &sample_tools());
+        assert_eq!(count_cache_controls(&wire), 2);
+        assert!(wire["system"].is_array());
+
+        let official = AnthropicProvider::new(Some("k".into())).with_prompt_cache(false);
+        let wire = request_wire(&official, &sample_messages(), &sample_tools());
+        assert_eq!(count_cache_controls(&wire), 0);
+        assert_eq!(wire["system"], "You are a careful assistant.");
+        assert_eq!(wire["messages"][2]["content"], "latest question");
+    }
+
+    #[test]
+    fn prompt_cache_breakpoint_on_tool_result_tool_use_and_vision_last_blocks() {
+        let provider = AnthropicProvider::new(Some("k".into()));
+
+        // Tool result as the final message (continuing a tool loop).
+        let messages = vec![
+            Message::text("system", "sys"),
+            Message::tool_result("call_1", "lookup", "result text"),
+        ];
+        let wire = request_wire(&provider, &messages, &sample_tools());
+        let last = &wire["messages"][0]["content"][0];
+        assert_eq!(last["type"], "tool_result");
+        assert_eq!(
+            last["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+
+        // Assistant tool call as the final message.
+        let messages = vec![
+            Message::text("system", "sys"),
+            Message::assistant_tool_calls(
+                "",
+                vec![crate::ToolCall {
+                    name: "lookup".to_string(),
+                    arguments: serde_json::json!({"q": "x"}),
+                    id: "call_1".to_string(),
+                }],
+            ),
+        ];
+        let wire = request_wire(&provider, &messages, &sample_tools());
+        let last = &wire["messages"][0]["content"][0];
+        assert_eq!(last["type"], "tool_use");
+        assert_eq!(
+            last["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+
+        // Vision message: breakpoint lands on the trailing text block.
+        let messages = vec![
+            Message::text("system", "sys"),
+            Message::text("user", "what is this?").with_images(vec![crate::MessageImage {
+                data: "aGVsbG8=".to_string(),
+                mime: "image/png".to_string(),
+            }]),
+        ];
+        let wire = request_wire(&provider, &messages, &[]);
+        let content = &wire["messages"][0]["content"];
+        assert_eq!(content[0]["type"], "image");
+        assert!(content[0].get("cache_control").is_none());
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(
+            content[1]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn prompt_cache_skips_empty_system_empty_last_message_and_no_messages() {
+        let provider = AnthropicProvider::new(Some("k".into()));
+
+        // No system prompt + empty last message: no breakpoints at all,
+        // and the wire shapes are unchanged.
+        let messages = vec![Message::text("user", "")];
+        let wire = request_wire(&provider, &messages, &[]);
+        assert!(wire["system"].is_null());
+        assert_eq!(wire["messages"][0]["content"], "");
+        assert_eq!(count_cache_controls(&wire), 0);
+
+        // Empty system text: plain-string form, no system breakpoint.
+        let messages = vec![Message::text("system", "   "), Message::text("user", "hi")];
+        let wire = request_wire(&provider, &messages, &[]);
+        assert_eq!(wire["system"], "   ");
+        assert_eq!(count_cache_controls(&wire), 1);
+
+        // System-only conversation: one (system) breakpoint, no panic.
+        let messages = vec![Message::text("system", "only system")];
+        let wire = request_wire(&provider, &messages, &[]);
+        assert_eq!(wire["messages"], serde_json::json!([]));
+        assert_eq!(count_cache_controls(&wire), 1);
+
+        // No messages at all: no panic, no breakpoints.
+        let wire = request_wire(&provider, &[], &[]);
+        assert_eq!(count_cache_controls(&wire), 0);
     }
 }

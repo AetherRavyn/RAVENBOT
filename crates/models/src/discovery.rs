@@ -1,7 +1,7 @@
 //! Dynamic model discovery — fetch available models from each provider's
 //! `/models` endpoint, cache with TTL, and detect free models.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -264,26 +264,78 @@ struct CacheEntry {
     fetched_at: Instant,
 }
 
-// ── OpenCode Go metadata ────────────────────────────────────────────────────
+// ── models.dev live catalog metadata ────────────────────────────────────────
 
 /// One model's facts from `models.dev/api.json`.
 ///
-/// The live Go `/models` endpoint returns ids only. models.dev is the registry
-/// OpenCode itself uses, and it carries the name, context window, price,
-/// capability flags — and, crucially, which wire protocol the model is served
-/// over — for every Go model. Using it is what makes the list self-updating
-/// without a hardcoded table in this repository.
+/// models.dev is the registry OpenCode itself uses, and it carries the name,
+/// context window, price, and capability flags for (almost) every provider we
+/// support: `limit: {context, output}`, `cost: {input, output}` (USD per 1M
+/// tokens), `modalities: {input: [...]}`, `attachment`, `tool_call`,
+/// `reasoning`. Using it is what makes the lists self-updating without a
+/// hardcoded table in this repository: a model added to the registry gets
+/// correct metadata here with no RAVENBOT release.
+///
+/// Every fact is `Option`: `None` means models.dev did not state it, so the
+/// generic merge ([`apply_models_dev_meta`]) preserves whatever the
+/// provider's own `/models` response said. OpenCode Go is the one exception —
+/// its live list carries ids only, so [`apply_go_meta`] supplies the old
+/// zero/true defaults for unstated facts there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct GoModelMeta {
-    name: String,
-    context_window: u32,
-    input_cost_micros: u64,
-    output_cost_micros: u64,
-    supports_vision: bool,
-    supports_tools: bool,
-    reasoning: bool,
-    /// "openai" | "anthropic" | "responses" | "google" | ""
+struct ModelsDevModelMeta {
+    name: Option<String>,
+    context_window: Option<u32>,
+    input_cost_micros: Option<u64>,
+    output_cost_micros: Option<u64>,
+    supports_vision: Option<bool>,
+    supports_tools: Option<bool>,
+    reasoning: Option<bool>,
+    /// "openai" | "anthropic" | "responses" | "google" | "" — from
+    /// `provider.npm`; only populated on models.dev's opencode slices.
     protocol: String,
+}
+
+/// Our provider id -> models.dev provider id, for every provider we support
+/// that has a models.dev slice (verified against the live registry).
+///
+/// Deliberately absent:
+/// - `ollama`: models.dev only lists `ollama-cloud` (Ollama's hosted service,
+///   per-token pricing). Our ollama is a local daemon whose `name:tag` ids
+///   and free local pricing could be corrupted by a coincidental exact match
+///   against a cloud model.
+/// - `local` and user-defined custom ids: no models.dev slice to key on;
+///   their live/extractor facts pass through untouched.
+const MODELS_DEV_PROVIDER_MAP: &[(&str, &str)] = &[
+    ("anthropic", "anthropic"),
+    ("claude", "anthropic"), // alias: ProviderManager resolves claude -> Anthropic
+    ("openai", "openai"),
+    ("openrouter", "openrouter"),
+    ("gemini", "google"),
+    ("google", "google"), // alias: ProviderManager resolves google -> Gemini
+    ("xai", "xai"),
+    ("grok", "xai"), // alias: ProviderManager resolves grok -> XAI
+    ("deepseek", "deepseek"),
+    ("groq", "groq"),
+    ("mistral", "mistral"),
+    ("together", "togetherai"),
+    ("perplexity", "perplexity"),
+    ("cohere", "cohere"),
+    ("mimo", "xiaomi"),
+    ("xiaomi", "xiaomi"), // alias: ProviderManager resolves xiaomi -> MiMo
+    ("opencode", "opencode"),
+    ("opencode-go", "opencode-go"),
+    ("commandcode", "commandcode"),
+    ("cline", "cline-pass"),
+    ("tokenrouter", "tokenrouter"),
+];
+
+/// models.dev provider id for one of our provider ids (case/space tolerant).
+fn models_dev_provider_id(provider: &str) -> Option<&'static str> {
+    let lower = provider.trim().to_lowercase();
+    MODELS_DEV_PROVIDER_MAP
+        .iter()
+        .find(|entry| entry.0 == lower.as_str())
+        .map(|entry| entry.1)
 }
 
 fn protocol_from_npm(npm: &str) -> &'static str {
@@ -296,55 +348,59 @@ fn protocol_from_npm(npm: &str) -> &'static str {
     }
 }
 
-/// Parse the `opencode-go` slice of models.dev. Pure so it is testable without
-/// a network call.
-fn parse_go_meta(json: &serde_json::Value) -> HashMap<String, GoModelMeta> {
-    let Some(models) = json
-        .get("opencode-go")
-        .and_then(|p| p.get("models"))
-        .and_then(|m| m.as_object())
-    else {
-        return HashMap::new();
-    };
+/// Per-1M USD cost from a models.dev `cost` field, as micros. `None` when the
+/// registry does not state a (usable) price — never a fabricated zero.
+fn models_dev_micros(v: Option<&serde_json::Value>) -> Option<u64> {
+    v.and_then(|n| n.as_f64())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| (n * 1_000_000.0).round() as u64)
+}
 
+/// Parse one provider's `models` object from models.dev. Pure so it is
+/// testable without a network call. Missing/malformed fields become `None`
+/// facts, never panics.
+fn parse_models_dev_provider(
+    models: &serde_json::Map<String, serde_json::Value>,
+) -> HashMap<String, ModelsDevModelMeta> {
     let mut out = HashMap::with_capacity(models.len());
     for (id, m) in models {
         let cost = m.get("cost");
         let limit = m.get("limit");
-        let micros = |v: Option<&serde_json::Value>| -> u64 {
-            v.and_then(|n| n.as_f64())
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .map(|n| (n * 1_000_000.0).round() as u64)
-                .unwrap_or(0)
+        // Vision is only a stated fact when the registry says something about
+        // inputs: either `attachment` or a `modalities.input` list.
+        let attachment = m.get("attachment").and_then(|v| v.as_bool());
+        let modalities_vision = m
+            .pointer("/modalities/input")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some("image")));
+        let supports_vision = match (attachment, modalities_vision) {
+            (None, None) => None,
+            (a, mv) => Some(a.unwrap_or(false) || mv.unwrap_or(false)),
         };
-        let vision = m
-            .get("attachment")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || m.pointer("/modalities/input")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().any(|x| x.as_str() == Some("image")))
-                .unwrap_or(false);
         out.insert(
             id.clone(),
-            GoModelMeta {
+            ModelsDevModelMeta {
                 name: m
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(id)
-                    .to_string(),
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 context_window: limit
                     .and_then(|l| l.get("context"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32,
-                input_cost_micros: micros(cost.and_then(|c| c.get("input"))),
-                output_cost_micros: micros(cost.and_then(|c| c.get("output"))),
-                supports_vision: vision,
-                supports_tools: m.get("tool_call").and_then(|v| v.as_bool()).unwrap_or(true),
-                reasoning: m
-                    .get("reasoning")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                    .and_then(|v| {
+                        v.as_u64().or_else(|| {
+                            v.as_f64()
+                                .filter(|n| n.is_finite() && *n >= 0.0)
+                                .map(|n| n as u64)
+                        })
+                    })
+                    .filter(|n| *n > 0)
+                    .map(|n| n as u32),
+                input_cost_micros: models_dev_micros(cost.and_then(|c| c.get("input"))),
+                output_cost_micros: models_dev_micros(cost.and_then(|c| c.get("output"))),
+                supports_vision,
+                supports_tools: m.get("tool_call").and_then(|v| v.as_bool()),
+                reasoning: m.get("reasoning").and_then(|v| v.as_bool()),
                 protocol: m
                     .pointer("/provider/npm")
                     .and_then(|v| v.as_str())
@@ -357,6 +413,33 @@ fn parse_go_meta(json: &serde_json::Value) -> HashMap<String, GoModelMeta> {
     out
 }
 
+/// Parse the full models.dev document, keeping only the providers we support
+/// (see [`MODELS_DEV_PROVIDER_MAP`]). Keyed by models.dev provider id.
+/// Unknown providers, and provider entries without a `models` object, are
+/// ignored. Pure so it is testable without a network call.
+fn parse_models_dev_catalog(
+    json: &serde_json::Value,
+) -> HashMap<String, HashMap<String, ModelsDevModelMeta>> {
+    let wanted: HashSet<&str> = MODELS_DEV_PROVIDER_MAP
+        .iter()
+        .map(|(_, dev)| *dev)
+        .collect();
+    let Some(providers) = json.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (provider_id, provider) in providers {
+        if !wanted.contains(provider_id.as_str()) {
+            continue;
+        }
+        let Some(models) = provider.get("models").and_then(|m| m.as_object()) else {
+            continue;
+        };
+        out.insert(provider_id.clone(), parse_models_dev_provider(models));
+    }
+    out
+}
+
 /// Wire protocol for a live model id.
 ///
 /// Exact metadata wins. When a model is newer than the models.dev snapshot, its
@@ -364,7 +447,7 @@ fn parse_go_meta(json: &serde_json::Value) -> HashMap<String, GoModelMeta> {
 /// sibling is served over `/responses`, and `glm-5.1` belongs to an
 /// OpenAI-compatible family. This is metadata-derived, not a vendored list:
 /// adding a new Grok to models.dev changes the answer automatically.
-fn protocol_for<'a>(id: &str, meta: &'a HashMap<String, GoModelMeta>) -> Option<&'a str> {
+fn protocol_for<'a>(id: &str, meta: &'a HashMap<String, ModelsDevModelMeta>) -> Option<&'a str> {
     if let Some(m) = meta.get(id) {
         if !m.protocol.is_empty() {
             return Some(m.protocol.as_str());
@@ -386,7 +469,7 @@ fn protocol_for<'a>(id: &str, meta: &'a HashMap<String, GoModelMeta>) -> Option<
 /// endpoint.
 fn apply_go_meta(
     mut models: Vec<DiscoveredModel>,
-    meta: &HashMap<String, GoModelMeta>,
+    meta: &HashMap<String, ModelsDevModelMeta>,
 ) -> Vec<DiscoveredModel> {
     if meta.is_empty() {
         // Metadata unreachable. The live ids still work for the majority
@@ -408,35 +491,97 @@ fn apply_go_meta(
 
     for m in &mut models {
         let Some(x) = meta.get(&m.id) else { continue };
-        if !x.name.is_empty() {
-            m.name = x.name.clone();
+        // Go's live list carries no facts, so unstated registry facts keep the
+        // historical Go defaults here (contrast `apply_models_dev_meta`).
+        if let Some(name) = &x.name {
+            m.name = name.clone();
         }
-        if x.context_window > 0 {
-            m.context_window = x.context_window;
+        if let Some(context_window) = x.context_window {
+            m.context_window = context_window;
         }
-        m.input_cost_per_1m = x.input_cost_micros as f64 / 1_000_000.0;
-        m.output_cost_per_1m = x.output_cost_micros as f64 / 1_000_000.0;
-        m.supports_tools = x.supports_tools;
-        m.supports_vision = x.supports_vision;
-        m.reasoning = x.reasoning;
-        m.is_free = x.input_cost_micros == 0 && x.output_cost_micros == 0;
+        let input_micros = x.input_cost_micros.unwrap_or(0);
+        let output_micros = x.output_cost_micros.unwrap_or(0);
+        m.input_cost_per_1m = input_micros as f64 / 1_000_000.0;
+        m.output_cost_per_1m = output_micros as f64 / 1_000_000.0;
+        m.supports_tools = x.supports_tools.unwrap_or(true);
+        m.supports_vision = x.supports_vision.unwrap_or(false);
+        m.reasoning = x.reasoning.unwrap_or(false);
+        m.is_free = input_micros == 0 && output_micros == 0;
     }
 
     models.sort_by(|a, b| b.is_free.cmp(&a.is_free).then_with(|| a.name.cmp(&b.name)));
     models
 }
 
-/// `(fetched_at, metadata)` held behind one lock.
-type GoMetaCache = Arc<Mutex<Option<(Instant, HashMap<String, GoModelMeta>)>>>;
+/// Apply models.dev facts to a provider's live id list — the generic path for
+/// every supported provider except OpenCode Go.
+///
+/// Merge rules: exact provider+model id match only; only facts the registry
+/// actually states overwrite the live/extractor values; a model with no
+/// registry entry (or a missing/empty catalog) passes through byte-for-byte.
+/// Nothing is pruned, added, or reordered — pruning exists only in
+/// [`apply_go_meta`], scoped to OpenCode Go's unimplemented wire protocols.
+/// `is_free` is recomputed only when the registry states both prices.
+fn apply_models_dev_meta(
+    mut models: Vec<DiscoveredModel>,
+    meta: Option<&HashMap<String, ModelsDevModelMeta>>,
+) -> Vec<DiscoveredModel> {
+    let Some(meta) = meta.filter(|m| !m.is_empty()) else {
+        return models;
+    };
+    for m in &mut models {
+        let Some(x) = meta.get(&m.id) else { continue };
+        if let Some(name) = &x.name {
+            m.name = name.clone();
+        }
+        if let Some(context_window) = x.context_window {
+            m.context_window = context_window;
+        }
+        if let Some(input_micros) = x.input_cost_micros {
+            m.input_cost_per_1m = input_micros as f64 / 1_000_000.0;
+        }
+        if let Some(output_micros) = x.output_cost_micros {
+            m.output_cost_per_1m = output_micros as f64 / 1_000_000.0;
+        }
+        if x.input_cost_micros.is_some() && x.output_cost_micros.is_some() {
+            m.is_free = x.input_cost_micros == Some(0) && x.output_cost_micros == Some(0);
+        }
+        if let Some(vision) = x.supports_vision {
+            m.supports_vision = vision;
+        }
+        if let Some(tools) = x.supports_tools {
+            m.supports_tools = tools;
+        }
+        if let Some(reasoning) = x.reasoning {
+            m.reasoning = reasoning;
+        }
+    }
+    models
+}
+
+/// `(fetched_at, catalog)` held behind one lock; catalog is keyed by
+/// models.dev provider id. Same 6-hour TTL the Go slice always had.
+type ModelsDevMetaCache = Arc<
+    Mutex<
+        Option<(
+            Instant,
+            HashMap<String, HashMap<String, ModelsDevModelMeta>>,
+        )>,
+    >,
+>;
+
+const MODELS_DEV_META_TTL: Duration = Duration::from_secs(6 * 3600);
+const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 
 /// Model discovery service with TTL caching.
 pub struct ModelDiscovery {
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
     ttl: Duration,
     client: reqwest::Client,
-    /// models.dev's OpenCode Go slice, cached separately: it changes far less
-    /// often than a provider's live id list and the document is several MB.
-    go_meta: GoMetaCache,
+    /// The full models.dev catalog (supported providers only), cached
+    /// separately: it changes far less often than a provider's live id list
+    /// and the document is several MB.
+    models_dev_meta: ModelsDevMetaCache,
 }
 
 impl ModelDiscovery {
@@ -450,7 +595,7 @@ impl ModelDiscovery {
                 .timeout(Duration::from_secs(15))
                 .build()
                 .unwrap_or_default(),
-            go_meta: Arc::new(Mutex::new(None)),
+            models_dev_meta: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -541,6 +686,7 @@ impl ModelDiscovery {
         let models = self
             .fetch_with_endpoint(provider, api_key, &endpoint)
             .await?;
+        let models = self.enrich_from_models_dev(provider, models).await;
         let mut cache = self.cache.lock().await;
         cache.insert(
             provider.to_string(),
@@ -564,29 +710,53 @@ impl ModelDiscovery {
         let models = self
             .fetch_with_endpoint(provider, api_key, endpoint)
             .await?;
-        if provider == "opencode-go" {
-            let meta = self.opencode_go_meta().await;
-            return Ok(apply_go_meta(models, &meta));
-        }
-        Ok(models)
+        Ok(self.enrich_from_models_dev(provider, models).await)
     }
 
-    /// Load and cache models.dev's OpenCode Go metadata (6 hour TTL).
+    /// Overlay models.dev metadata on a live id list.
     ///
-    /// Failure is not fatal: the caller falls back to the live id list. The
-    /// cache is only populated on success, so a transient network error does
-    /// not pin an empty table for six hours.
-    async fn opencode_go_meta(&self) -> HashMap<String, GoModelMeta> {
-        {
-            let guard = self.go_meta.lock().await;
-            if let Some((fetched, meta)) = &*guard {
-                if fetched.elapsed() < Duration::from_secs(6 * 3600) {
-                    return meta.clone();
-                }
+    /// OpenCode Go keeps its deliberate protocol pruning; every other mapped
+    /// provider gets the non-pruning generic merge; unmapped providers
+    /// (ollama/local/custom ids) pass through without a catalog fetch.
+    async fn enrich_from_models_dev(
+        &self,
+        provider: &str,
+        models: Vec<DiscoveredModel>,
+    ) -> Vec<DiscoveredModel> {
+        if provider == "opencode-go" {
+            let catalog = self.models_dev_catalog().await;
+            let empty = HashMap::new();
+            let meta = catalog.get("opencode-go").unwrap_or(&empty);
+            return apply_go_meta(models, meta);
+        }
+        let Some(models_dev_id) = models_dev_provider_id(provider) else {
+            return models;
+        };
+        let catalog = self.models_dev_catalog().await;
+        match catalog.get(models_dev_id) {
+            Some(meta) => apply_models_dev_meta(models, Some(meta)),
+            None => models,
+        }
+    }
+
+    /// Load and cache the models.dev catalog for supported providers
+    /// (6 hour TTL, as the Go slice always had).
+    ///
+    /// Failure is not fatal: callers fall back to the live id list untouched.
+    /// The cache is only populated on success, so a transient network error
+    /// does not pin an empty table for six hours. The cache lock is held
+    /// across the fetch, which makes this single-flight: a
+    /// `fetch_all_providers` burst downloads the several-MB document once
+    /// instead of once per provider.
+    async fn models_dev_catalog(&self) -> HashMap<String, HashMap<String, ModelsDevModelMeta>> {
+        let mut guard = self.models_dev_meta.lock().await;
+        if let Some((fetched, catalog)) = &*guard {
+            if fetched.elapsed() < MODELS_DEV_META_TTL {
+                return catalog.clone();
             }
         }
 
-        let response = match self.client.get("https://models.dev/api.json").send().await {
+        let response = match self.client.get(MODELS_DEV_API_URL).send().await {
             Ok(r) if r.status().is_success() => r,
             _ => return HashMap::new(),
         };
@@ -594,13 +764,12 @@ impl ModelDiscovery {
             Ok(j) => j,
             Err(_) => return HashMap::new(),
         };
-        let meta = parse_go_meta(&json);
-        if meta.is_empty() {
-            return meta;
+        let catalog = parse_models_dev_catalog(&json);
+        if catalog.is_empty() {
+            return catalog;
         }
-        let mut guard = self.go_meta.lock().await;
-        *guard = Some((Instant::now(), meta.clone()));
-        meta
+        *guard = Some((Instant::now(), catalog.clone()));
+        catalog
     }
 
     async fn fetch_with_endpoint(
@@ -1040,12 +1209,13 @@ mod tests {
             }
         });
 
-        let meta = parse_go_meta(&json);
+        let catalog = parse_models_dev_catalog(&json);
+        let meta = &catalog["opencode-go"];
         assert_eq!(meta.len(), 4);
         assert_eq!(meta["deepseek-v4.1-flash"].protocol, "openai");
-        assert_eq!(meta["deepseek-v4.1-flash"].context_window, 1_000_000);
-        assert_eq!(meta["deepseek-v4.1-flash"].input_cost_micros, 150_000);
-        assert!(meta["deepseek-v4.1-flash"].reasoning);
+        assert_eq!(meta["deepseek-v4.1-flash"].context_window, Some(1_000_000));
+        assert_eq!(meta["deepseek-v4.1-flash"].input_cost_micros, Some(150_000));
+        assert_eq!(meta["deepseek-v4.1-flash"].reasoning, Some(true));
         assert_eq!(meta["claude-haiku-5-5"].protocol, "anthropic");
         assert_eq!(meta["gpt-6-luna"].protocol, "responses");
         assert_eq!(meta["gemini-4-argon"].protocol, "google");
@@ -1127,50 +1297,50 @@ mod tests {
         let mut meta = HashMap::new();
         meta.insert(
             "deepseek-v4.1-flash".into(),
-            GoModelMeta {
-                name: "DeepSeek V4.1 Flash".into(),
-                context_window: 1_000_000,
-                input_cost_micros: 300_000,
-                output_cost_micros: 1_200_000,
-                supports_tools: true,
-                reasoning: true,
+            ModelsDevModelMeta {
+                name: Some("DeepSeek V4.1 Flash".into()),
+                context_window: Some(1_000_000),
+                input_cost_micros: Some(300_000),
+                output_cost_micros: Some(1_200_000),
+                supports_tools: Some(true),
+                reasoning: Some(true),
                 protocol: "openai".into(),
                 ..Default::default()
             },
         );
         meta.insert(
             "claude-haiku-5-5".into(),
-            GoModelMeta {
-                name: "Claude Haiku 5.5".into(),
+            ModelsDevModelMeta {
+                name: Some("Claude Haiku 5.5".into()),
                 protocol: "anthropic".into(),
-                supports_tools: true,
+                supports_tools: Some(true),
                 ..Default::default()
             },
         );
         meta.insert(
             "gpt-6-luna".into(),
-            GoModelMeta {
+            ModelsDevModelMeta {
                 protocol: "responses".into(),
                 ..Default::default()
             },
         );
         meta.insert(
             "gemini-4-argon".into(),
-            GoModelMeta {
+            ModelsDevModelMeta {
                 protocol: "google".into(),
                 ..Default::default()
             },
         );
         meta.insert(
             "grok-4.7".into(),
-            GoModelMeta {
+            ModelsDevModelMeta {
                 protocol: "responses".into(),
                 ..Default::default()
             },
         );
         meta.insert(
             "glm-5.3".into(),
-            GoModelMeta {
+            ModelsDevModelMeta {
                 protocol: "openai".into(),
                 ..Default::default()
             },
@@ -1220,6 +1390,310 @@ mod tests {
         let out = apply_go_meta(live, &HashMap::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "deepseek-v4.1-flash");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn discovered(
+        id: &str,
+        name: &str,
+        context_window: u32,
+        input_cost_per_1m: f64,
+        output_cost_per_1m: f64,
+        supports_vision: bool,
+        supports_tools: bool,
+        reasoning: bool,
+        is_free: bool,
+    ) -> DiscoveredModel {
+        DiscoveredModel {
+            id: id.into(),
+            name: name.into(),
+            context_window,
+            input_cost_per_1m,
+            output_cost_per_1m,
+            supports_vision,
+            supports_tools,
+            reasoning,
+            is_free,
+        }
+    }
+
+    #[test]
+    fn models_dev_catalog_parses_supported_providers_and_tolerates_gaps() {
+        let json = serde_json::json!({
+            "anthropic": {
+                "id": "anthropic",
+                "models": {
+                    "claude-test-opus": {
+                        "id": "claude-test-opus",
+                        "name": "Claude Test Opus",
+                        "reasoning": true,
+                        "tool_call": true,
+                        "attachment": true,
+                        "modalities": { "input": ["text", "image"] },
+                        "limit": { "context": 200000, "output": 32000 },
+                        "cost": { "input": 15, "output": 75 },
+                        "release_date": "2026-01-01"
+                    },
+                    "claude-test-partial": {
+                        "id": "claude-test-partial",
+                        "name": "Claude Test Partial",
+                        "limit": { "context": 128000 }
+                    }
+                }
+            },
+            "google": {
+                "id": "google",
+                "models": {
+                    "gemini-test-flash": {
+                        "id": "gemini-test-flash",
+                        "name": "Gemini Test Flash",
+                        "tool_call": false,
+                        "modalities": { "input": ["text"] },
+                        "limit": { "context": 1048576 },
+                        "cost": { "input": 0.3 }
+                    }
+                }
+            },
+            "deepseek": {
+                "id": "deepseek",
+                "models": {
+                    // Every fact missing: must parse to all-`None`, not panic.
+                    "deepseek-test-flash": { "id": "deepseek-test-flash" }
+                }
+            },
+            // Unknown provider: ignored entirely.
+            "acme-unknown": {
+                "id": "acme-unknown",
+                "models": {
+                    "acme-1": {
+                        "id": "acme-1",
+                        "name": "Acme 1",
+                        "cost": { "input": 1, "output": 2 }
+                    }
+                }
+            },
+            // Supported provider without a `models` object: tolerated.
+            "groq": { "id": "groq" }
+        });
+
+        let catalog = parse_models_dev_catalog(&json);
+        let keys: HashSet<&str> = catalog.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            HashSet::from(["anthropic", "google", "deepseek"]),
+            "only supported providers with a models object are kept"
+        );
+
+        let opus = &catalog["anthropic"]["claude-test-opus"];
+        assert_eq!(opus.name.as_deref(), Some("Claude Test Opus"));
+        assert_eq!(opus.context_window, Some(200_000));
+        assert_eq!(opus.input_cost_micros, Some(15_000_000));
+        assert_eq!(opus.output_cost_micros, Some(75_000_000));
+        assert_eq!(opus.supports_vision, Some(true));
+        assert_eq!(opus.supports_tools, Some(true));
+        assert_eq!(opus.reasoning, Some(true));
+
+        let partial = &catalog["anthropic"]["claude-test-partial"];
+        assert_eq!(partial.context_window, Some(128_000));
+        assert_eq!(partial.input_cost_micros, None);
+        assert_eq!(partial.output_cost_micros, None);
+        assert_eq!(partial.supports_vision, None);
+        assert_eq!(partial.supports_tools, None);
+        assert_eq!(partial.reasoning, None);
+
+        let flash = &catalog["google"]["gemini-test-flash"];
+        assert_eq!(flash.context_window, Some(1_048_576));
+        assert_eq!(flash.input_cost_micros, Some(300_000));
+        assert_eq!(
+            flash.output_cost_micros, None,
+            "unstated price stays unstated"
+        );
+        assert_eq!(flash.supports_vision, Some(false), "text-only modalities");
+        assert_eq!(flash.supports_tools, Some(false));
+
+        let bare = &catalog["deepseek"]["deepseek-test-flash"];
+        assert_eq!(bare, &ModelsDevModelMeta::default());
+    }
+
+    #[test]
+    fn models_dev_provider_mapping_covers_supported_providers() {
+        for (ours, dev) in [
+            ("anthropic", "anthropic"),
+            ("claude", "anthropic"),
+            ("openai", "openai"),
+            ("openrouter", "openrouter"),
+            ("gemini", "google"),
+            ("google", "google"),
+            ("xai", "xai"),
+            ("grok", "xai"),
+            ("deepseek", "deepseek"),
+            ("groq", "groq"),
+            ("mistral", "mistral"),
+            ("together", "togetherai"),
+            ("perplexity", "perplexity"),
+            ("cohere", "cohere"),
+            ("mimo", "xiaomi"),
+            ("xiaomi", "xiaomi"),
+            ("opencode", "opencode"),
+            ("opencode-go", "opencode-go"),
+            ("commandcode", "commandcode"),
+            ("cline", "cline-pass"),
+            ("tokenrouter", "tokenrouter"),
+        ] {
+            assert_eq!(models_dev_provider_id(ours), Some(dev), "{ours}");
+        }
+        assert_eq!(models_dev_provider_id(" GEMINI "), Some("google"));
+        // No slice to key on: local daemon and unknown ids stay unmapped.
+        assert_eq!(models_dev_provider_id("ollama"), None);
+        assert_eq!(models_dev_provider_id("local"), None);
+        assert_eq!(models_dev_provider_id("acme-unknown"), None);
+    }
+
+    #[test]
+    fn models_dev_merge_applies_stated_facts_and_preserves_on_miss() {
+        let mut meta = HashMap::new();
+        meta.insert(
+            "claude-test-opus".into(),
+            ModelsDevModelMeta {
+                name: Some("Claude Test Opus".into()),
+                context_window: Some(200_000),
+                input_cost_micros: Some(15_000_000),
+                output_cost_micros: Some(75_000_000),
+                supports_vision: Some(true),
+                supports_tools: Some(true),
+                reasoning: Some(true),
+                ..Default::default()
+            },
+        );
+        meta.insert(
+            "claude-test-free".into(),
+            ModelsDevModelMeta {
+                context_window: Some(100_000),
+                input_cost_micros: Some(0),
+                output_cost_micros: Some(0),
+                ..Default::default()
+            },
+        );
+        meta.insert(
+            "claude-test-partial".into(),
+            ModelsDevModelMeta {
+                context_window: Some(500_000),
+                ..Default::default()
+            },
+        );
+
+        let live = vec![
+            // Live extractor knew nothing: registry facts must land.
+            discovered(
+                "claude-test-opus",
+                "claude-test-opus",
+                8192,
+                0.0,
+                0.0,
+                false,
+                false,
+                false,
+                true,
+            ),
+            // Registry says free with both prices stated.
+            discovered(
+                "claude-test-free",
+                "Free Live",
+                8192,
+                9.0,
+                9.0,
+                true,
+                true,
+                false,
+                false,
+            ),
+            // Only context stated: everything else must survive.
+            discovered(
+                "claude-test-partial",
+                "Partial Live",
+                8192,
+                3.0,
+                4.0,
+                false,
+                true,
+                false,
+                false,
+            ),
+            // No registry entry at all: preserved byte-for-byte.
+            discovered(
+                "claude-test-missing",
+                "Missing Live",
+                64000,
+                1.0,
+                2.0,
+                true,
+                false,
+                true,
+                false,
+            ),
+        ];
+        let missing_before = serde_json::to_value(&live[3]).unwrap();
+
+        let out = apply_models_dev_meta(live, Some(&meta));
+        assert_eq!(out.len(), 4, "generic merge never prunes");
+        assert_eq!(
+            out.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "claude-test-opus",
+                "claude-test-free",
+                "claude-test-partial",
+                "claude-test-missing"
+            ],
+            "order is preserved"
+        );
+
+        let opus = &out[0];
+        assert_eq!(opus.name, "Claude Test Opus");
+        assert_eq!(opus.context_window, 200_000);
+        assert_eq!(opus.input_cost_per_1m, 15.0);
+        assert_eq!(opus.output_cost_per_1m, 75.0);
+        assert!(opus.supports_vision && opus.supports_tools && opus.reasoning);
+        assert!(!opus.is_free, "stated prices override the live free guess");
+
+        let free = &out[1];
+        assert_eq!(free.name, "Free Live", "unstated name preserved");
+        assert_eq!(free.context_window, 100_000);
+        assert_eq!(free.input_cost_per_1m, 0.0);
+        assert!(free.supports_vision, "unstated vision preserved");
+        assert!(free.is_free);
+
+        let partial = &out[2];
+        assert_eq!(partial.name, "Partial Live");
+        assert_eq!(partial.context_window, 500_000);
+        assert_eq!(partial.input_cost_per_1m, 3.0, "unstated price preserved");
+        assert_eq!(partial.output_cost_per_1m, 4.0);
+        assert!(partial.supports_tools, "unstated tools flag preserved");
+
+        assert_eq!(
+            serde_json::to_value(&out[3]).unwrap(),
+            missing_before,
+            "a models.dev miss must not touch the live model"
+        );
+    }
+
+    #[test]
+    fn models_dev_merge_with_no_catalog_preserves_live_list() {
+        let live = vec![discovered(
+            "gemini-test-flash",
+            "Gemini Test Flash",
+            8192,
+            0.0,
+            0.0,
+            true,
+            true,
+            false,
+            false,
+        )];
+        let before = serde_json::to_value(&live).unwrap();
+        for meta in [None, Some(&HashMap::new())] {
+            let out = apply_models_dev_meta(live.clone(), meta);
+            assert_eq!(serde_json::to_value(&out).unwrap(), before);
+        }
     }
 
     /// Live end-to-end check of the self-updating Go catalog.

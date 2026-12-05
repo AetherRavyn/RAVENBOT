@@ -504,6 +504,28 @@ fn permission_resource_string(tool_name: &str, arguments: &serde_json::Value) ->
     tool_name.to_string()
 }
 
+/// How long [`Runtime::request_approval`] (and the CLI Ask gate built on it)
+/// parks a run waiting for a human decision before denying fail-closed.
+/// Ten minutes: long enough to answer from another surface, bounded enough
+/// that an unattended card cannot stall a run forever.
+const APPROVAL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Decision returned by a parked approval wait.
+///
+/// [`Runtime::request_approval`] collapses these to a bool for the native
+/// tool loop; the CLI startup gate consumes the richer outcome so it can
+/// tell the user *why* the CLI agent never started (denied vs timed out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalOutcome {
+    Allowed,
+    /// A person (or deciding surface) denied the request.
+    Denied,
+    /// Nobody decided within [`APPROVAL_WAIT_TIMEOUT`].
+    TimedOut,
+    /// The row expired or disappeared before any decision (fail-closed).
+    Expired,
+}
+
 /// Outcome of evaluating permission rules for one tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PermissionGate {
@@ -628,7 +650,7 @@ fn plan_mode_refusal(
     ))
 }
 
-/// Find a `Deny` permission rule matching a CLI-agent invocation.
+/// Find a permission rule of `effect` matching a CLI-agent invocation.
 ///
 /// The CLI path has no native tool call, so a rule is matched against
 /// several tool candidates for the same invocation: `"cli_agent"`, the
@@ -641,20 +663,17 @@ fn plan_mode_refusal(
 /// subprocess, so prefix patterns anchor on what the user actually
 /// asked rather than on the runtime's preamble.
 ///
-/// MVP scope, deliberately narrow: only `Deny` blocks here. `Ask`
-/// rules do NOT block (or park for approval) CLI runs — interactive
-/// Ask for CLI startup needs the approval-broker/parking machinery
-/// that lives in the native tool loop, which is a follow-up;
-/// silently treating Ask as Deny would lie about why a run stopped.
-/// `Allow` rules likewise have no effect on this path beyond
-/// deny-first precedence: any matching `Deny` wins over any matching
-/// `Ask`/`Allow`, in any rule order, mirroring
-/// [`permission_rule_effect`].
-fn cli_permission_denied(
+/// Precedence between effects is the caller's, mirroring
+/// [`ravenbot_core::permission_rule_effect`]'s deny-first order: the CLI
+/// gate checks `Deny` first, and only then `Ask`, so a matching `Deny`
+/// wins over a matching `Ask`/`Allow` in any rule order. `Allow` rules
+/// have no effect on this path beyond that precedence.
+fn cli_permission_rule(
     bot: &ravenbot_core::Bot,
     kind: &str,
     program: &str,
     resource: &str,
+    effect: ravenbot_core::PermissionRuleEffect,
 ) -> Option<ravenbot_core::PermissionRule> {
     let program_file_name = std::path::Path::new(program)
         .file_name()
@@ -664,12 +683,94 @@ fn cli_permission_denied(
         .permission_rules
         .iter()
         .find(|rule| {
-            rule.effect == ravenbot_core::PermissionRuleEffect::Deny
+            rule.effect == effect
                 && ["cli_agent", kind, program, program_file_name]
                     .iter()
                     .any(|candidate| !candidate.is_empty() && rule.matches(candidate, resource))
         })
         .cloned()
+}
+
+/// Find a `Deny` permission rule matching a CLI-agent invocation.
+fn cli_permission_denied(
+    bot: &ravenbot_core::Bot,
+    kind: &str,
+    program: &str,
+    resource: &str,
+) -> Option<ravenbot_core::PermissionRule> {
+    cli_permission_rule(
+        bot,
+        kind,
+        program,
+        resource,
+        ravenbot_core::PermissionRuleEffect::Deny,
+    )
+}
+
+/// Find an `Ask` permission rule matching a CLI-agent invocation.
+///
+/// A match parks CLI startup on the same approval machinery the native
+/// tool loop uses (see `cli_ask_disposition` for when it instead
+/// auto-allows with a recorded decision).
+fn cli_permission_ask(
+    bot: &ravenbot_core::Bot,
+    kind: &str,
+    program: &str,
+    resource: &str,
+) -> Option<ravenbot_core::PermissionRule> {
+    cli_permission_rule(
+        bot,
+        kind,
+        program,
+        resource,
+        ravenbot_core::PermissionRuleEffect::Ask,
+    )
+}
+
+/// How a matching CLI `Ask` rule resolves for one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliAskDisposition {
+    /// Park on an approval card and wait for a decision.
+    ParkForApproval,
+    /// Create the approval row and immediately decide it allowed, with
+    /// the decision recorded in the audit ledger (never silent).
+    AutoAllow,
+}
+
+/// Resolve a matching CLI `Ask` rule against the run's approval policy.
+///
+/// Mirrors the native ladder in [`resolve_permission_gate`], where an
+/// `Ask` rule forces an approval card even in `Full` mode: here the
+/// bot's own `approval_mode` therefore does not matter — in an
+/// interactive context (no per-run policy, not headless) the startup
+/// parks regardless of `Full`/`Auto`/`Ask`, and a `Review` run parks
+/// too (its cards are answerable from the attention surfaces, and
+/// timing out denies fail-closed, exactly as native `Review`).
+///
+/// The exceptions are the unattended policies, where parking would
+/// only stall the run until the timeout: an explicit `AllowAll`
+/// policy, an `Autonomous` office policy, and the process-global
+/// headless auto-allow (when no per-run policy overrides it) all
+/// auto-allow. The decision is still recorded — the approval row is
+/// created and decided allowed through the same path
+/// `request_approval` uses for headless runs — so the ledger can
+/// answer who/what let this CLI startup run. This `Autonomous`
+/// auto-allow is a deliberate CLI-startup choice: an office graph
+/// node handing a turn to a CLI bot is autonomous by construction,
+/// and an `Ask` rule matched on the prompt text must not park the
+/// whole graph for ten minutes.
+fn cli_ask_disposition(
+    policy: Option<RunApprovalPolicy>,
+    global_auto_allow: bool,
+) -> CliAskDisposition {
+    match policy {
+        Some(RunApprovalPolicy::AllowAll) | Some(RunApprovalPolicy::Autonomous) => {
+            CliAskDisposition::AutoAllow
+        }
+        Some(RunApprovalPolicy::Review) => CliAskDisposition::ParkForApproval,
+        None if global_auto_allow => CliAskDisposition::AutoAllow,
+        None => CliAskDisposition::ParkForApproval,
+    }
 }
 
 /// High-risk tools that remain normal autonomous office work. Anything not
@@ -3748,6 +3849,7 @@ impl Runtime {
             "test_routine" => "Test a routine".to_string(),
             "diagnostics" => "Check diagnostics".to_string(),
             "image_gen" => "Generate an image".to_string(),
+            "cli_agent" => "Start CLI agent".to_string(),
             _ => format!("Use {}", bare),
         }
     }
@@ -3943,6 +4045,44 @@ impl Runtime {
         risk: ravenbot_skills::SkillRisk,
         critical_reason: Option<&str>,
     ) -> Result<bool, RuntimeError> {
+        Ok(matches!(
+            self.request_approval_decision(
+                run,
+                bot,
+                tool_name,
+                arguments,
+                risk,
+                critical_reason,
+                false,
+            )
+            .await?,
+            ApprovalOutcome::Allowed
+        ))
+    }
+
+    /// The parking mechanism behind [`Self::request_approval`], returning
+    /// the richer [`ApprovalOutcome`] so callers without a model loop
+    /// (CLI-agent startup) can explain a denial vs a timeout.
+    ///
+    /// `force_auto_allow` records an immediate allowed decision instead
+    /// of parking, even when [`Self::auto_allow_for`] is false (the CLI
+    /// gate uses it for the `Autonomous` office policy; see
+    /// `cli_ask_disposition`). The row is still created and the decision
+    /// still audited — auto-allow is never silent.
+    ///
+    /// Fail-closed: anything abnormal (missing row, stale decision,
+    /// timeout) denies rather than running silent. Pause/cancel/kill
+    /// switch while parked propagate as `Err` exactly as before.
+    async fn request_approval_decision(
+        &self,
+        run: &mut Run,
+        bot: &ravenbot_core::Bot,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        risk: ravenbot_skills::SkillRisk,
+        critical_reason: Option<&str>,
+        force_auto_allow: bool,
+    ) -> Result<ApprovalOutcome, RuntimeError> {
         use ravenbot_skills::SkillRisk;
         let risk_str = if critical_reason.is_some() {
             "critical"
@@ -3984,12 +4124,21 @@ impl Runtime {
 
         // Headless (CLI / graph node / routine): nobody can answer, so
         // auto-allow with a clear audit trail instead of parking forever.
-        if self.auto_allow_for(run.id) {
+        // `force_auto_allow` is the CLI gate's autonomous-office case,
+        // recorded under its own source so the ledger stays truthful.
+        if force_auto_allow || self.auto_allow_for(run.id) {
+            let (auto_source, auto_note) = if force_auto_allow
+                && self.approval_policy_for(run.id) == Some(RunApprovalPolicy::Autonomous)
+            {
+                ("autonomous", "auto-allowed: autonomous office policy")
+            } else {
+                ("headless", "auto-allowed: headless run")
+            };
             let _ = ravenbot_db::queries::ApprovalQueries::decide(
                 self.db.pool(),
                 req.id,
                 true,
-                Some("auto-allowed: headless run"),
+                Some(auto_note),
             )
             .await;
             self.emit(StreamEvent::ApprovalDecided {
@@ -3997,14 +4146,9 @@ impl Runtime {
                 approval_id: req.id,
                 allowed: true,
             });
-            self.audit_approval_decision(
-                &req,
-                true,
-                "headless",
-                Some("auto-allowed: headless run"),
-            )
-            .await;
-            return Ok(true);
+            self.audit_approval_decision(&req, true, auto_source, Some(auto_note))
+                .await;
+            return Ok(ApprovalOutcome::Allowed);
         }
 
         // Park the run visibly: status event so the sidebar leaves
@@ -4020,12 +4164,13 @@ impl Runtime {
             approval: req.clone(),
         });
 
-        // Poll the row: short interval, bounded wait (10 min). The UI decides
-        // via decide_approval; expiry denies. The lease keeps the run visibly
-        // alive while the card is waiting.
+        // Poll the row: short interval, bounded wait
+        // ([`APPROVAL_WAIT_TIMEOUT`]). The UI decides via decide_approval;
+        // expiry denies. The lease keeps the run visibly alive while the
+        // card is waiting.
         let _approval_progress =
             self.progress_lease(run.id, "approval", Some(tool_name.to_string()));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let deadline = std::time::Instant::now() + APPROVAL_WAIT_TIMEOUT;
         loop {
             if self.kill_switch.is_triggered().await {
                 let _ = ravenbot_db::queries::ApprovalQueries::decide(
@@ -4116,7 +4261,7 @@ impl Runtime {
                     });
                     self.touch_run_progress(run.id, "tool", Some(tool_name))
                         .await;
-                    return Ok(true);
+                    return Ok(ApprovalOutcome::Allowed);
                 }
                 Some(ravenbot_core::ApprovalStatus::Denied) => {
                     // The deciding surface logged the ApprovalDecision row.
@@ -4125,7 +4270,7 @@ impl Runtime {
                         approval_id: req.id,
                         allowed: false,
                     });
-                    return Ok(false);
+                    return Ok(ApprovalOutcome::Denied);
                 }
                 Some(ravenbot_core::ApprovalStatus::Expired) => {
                     self.audit_approval_decision(&req, false, "expired", Some("approval expired"))
@@ -4135,7 +4280,7 @@ impl Runtime {
                         approval_id: req.id,
                         allowed: false,
                     });
-                    return Ok(false);
+                    return Ok(ApprovalOutcome::Expired);
                 }
                 None => {
                     self.audit_approval_decision(
@@ -4150,7 +4295,7 @@ impl Runtime {
                         approval_id: req.id,
                         allowed: false,
                     });
-                    return Ok(false);
+                    return Ok(ApprovalOutcome::Expired);
                 }
                 _ => {}
             }
@@ -4169,7 +4314,7 @@ impl Runtime {
                     approval_id: req.id,
                     allowed: false,
                 });
-                return Ok(false);
+                return Ok(ApprovalOutcome::TimedOut);
             }
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
@@ -7248,6 +7393,73 @@ impl Runtime {
         .await;
     }
 
+    /// Fail a CLI run blocked before spawn by a permission rule (`Deny`,
+    /// or an `Ask` whose approval was denied/timed out/expired).
+    ///
+    /// Mirrors the other pre-spawn CLI failures: persist an assistant
+    /// message explaining the rule, audit the block, complete the run
+    /// as Failure, persist it, emit `done`, and return the `TaskFailed`
+    /// the caller returns. The `execute_run` wrapper sees the run
+    /// already terminal (Failed) and does not re-finalize it.
+    ///
+    /// Never logs the prompt/resource text or env values: the rule's
+    /// tool/pattern are bot config, not user input (same invariant as
+    /// the post-exit audit below).
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_cli_permission_blocked(
+        &self,
+        run: &mut Run,
+        bot: &ravenbot_core::Bot,
+        kind: &str,
+        program: &str,
+        cwd: &std::path::Path,
+        effect: &str,
+        rule: &ravenbot_core::PermissionRule,
+        reason: String,
+    ) -> RuntimeError {
+        let msg = ravenbot_core::Message::assistant_from_bot(
+            run.thread_id,
+            bot.id,
+            bot.name.clone(),
+            reason.clone(),
+        );
+        if let Err(error) = ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await
+        {
+            return RuntimeError::Sql(error);
+        }
+        let _ = self
+            .audit_logger
+            .log_tool_call(
+                bot.id,
+                Some(run.id),
+                Some(run.thread_id),
+                "cli_agent",
+                serde_json::json!({
+                    "kind": kind,
+                    "program": program,
+                    "cwd": cwd.display().to_string(),
+                    "blocked": true,
+                    "effect": effect,
+                    "rule_tool": rule.tool.as_str(),
+                    "rule_pattern": rule.pattern.as_str(),
+                    "reason": reason.as_str(),
+                }),
+            )
+            .await;
+        run.complete(ravenbot_core::RunOutcome::Failure {
+            error: reason.clone(),
+        });
+        if let Err(error) = ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await {
+            return RuntimeError::Sql(error);
+        }
+        self.emit(StreamEvent::Status {
+            bot_id: bot.id,
+            thread_id: run.thread_id,
+            state: "done".to_string(),
+        });
+        RuntimeError::TaskFailed(reason)
+    }
+
     /// The execution loop. Callers use [`Runtime::execute_run`], which also
     /// finalizes the run when this returns an error.
     async fn execute_cli_agent_run(
@@ -7380,28 +7592,23 @@ impl Runtime {
         // Permission rules (`bot.config.permission_rules`) gate CLI
         // startup here, after the prompt is built and before any
         // process is spawned — previously this path was ungated while
-        // native tool calls were deny-first gated.
+        // native tool calls were deny-first gated. A rule is matched
+        // with the same candidates for every effect: tool `"*"`,
+        // `"cli_agent"`, the kind id, or the program (exact or file
+        // name), against the user's prompt text.
         //
-        // MVP scope is Deny-only, via `cli_permission_denied`: a
-        // matching Deny rule (tool `"*"`, `"cli_agent"`, the kind id,
-        // or the program) against the user's prompt text refuses the
-        // run. Ask rules deliberately do NOT block or park here —
-        // interactive Ask for CLI startup needs the approval-broker
-        // machinery that lives in the native tool loop and is a
-        // follow-up; silently treating Ask as Deny would lie about why
-        // the run stopped. Allow rules likewise have no effect beyond
-        // deny-first precedence (a Deny still wins).
+        // Precedence mirrors `permission_rule_effect` (deny-first):
+        // a matching `Deny` refuses the run outright, whatever else
+        // matches. A matching `Ask` (with no matching `Deny`) parks
+        // startup on the native approval machinery below. `Allow`
+        // rules have no effect beyond that precedence.
         //
-        // Surfacing mirrors the other CLI failures below (timeout,
-        // non-zero exit): persist an assistant message explaining the
-        // rule, audit the block, complete the run as Failure, persist
-        // it, and return Err(TaskFailed). The `execute_run` wrapper
-        // sees the run already terminal (Failed) and therefore does
-        // not re-finalize it, then propagates the Err — exactly as
-        // those exits behave. (Native blocked tools instead feed the
-        // reason back to the model and the run continues; a CLI
-        // invocation has no model loop to continue in, so a denied
-        // startup fails the run.)
+        // Blocked surfacing is shared (`fail_cli_permission_blocked`):
+        // persist an assistant message explaining the rule, audit the
+        // block, complete the run as Failure, and return Err. (Native
+        // blocked tools instead feed the reason back to the model and
+        // the run continues; a CLI invocation has no model loop to
+        // continue in, so a denied startup fails the run.)
         if let Some(rule) = cli_permission_denied(bot, cfg.kind.as_str(), &program, &last_user) {
             let blocked_reason = format!(
                 "permission rule denied cli_agent (rule tool {:?}, pattern {:?}): \
@@ -7412,46 +7619,87 @@ impl Runtime {
                 cfg.kind.as_str(),
                 program
             );
-            let msg = ravenbot_core::Message::assistant_from_bot(
-                run.thread_id,
-                bot.id,
-                bot.name.clone(),
-                blocked_reason.clone(),
-            );
-            ravenbot_db::queries::MessageQueries::insert(self.db.pool(), &msg).await?;
-            // Audit like the normal CLI completion below, marked
-            // blocked. Never log the prompt/resource text or env
-            // values here (same invariant as the post-exit audit): the
-            // rule's tool/pattern are bot config, not user input.
-            let _ = self
-                .audit_logger
-                .log_tool_call(
-                    bot.id,
-                    Some(run.id),
-                    Some(run.thread_id),
-                    "cli_agent",
-                    serde_json::json!({
-                        "kind": cfg.kind.as_str(),
-                        "program": program,
-                        "cwd": cwd.display().to_string(),
-                        "blocked": true,
-                        "effect": "deny",
-                        "rule_tool": rule.tool.as_str(),
-                        "rule_pattern": rule.pattern.as_str(),
-                        "reason": blocked_reason.as_str(),
-                    }),
+            return Err(self
+                .fail_cli_permission_blocked(
+                    run,
+                    bot,
+                    cfg.kind.as_str(),
+                    &program,
+                    &cwd,
+                    "deny",
+                    &rule,
+                    blocked_reason,
                 )
-                .await;
-            run.complete(RunOutcome::Failure {
-                error: blocked_reason.clone(),
+                .await);
+        }
+
+        // Ask: reuse the native parking mechanism verbatim
+        // (`request_approval_decision` creates the pending row, emits
+        // `ApprovalRequested`, holds the progress lease, polls the
+        // decision, and applies the same kill-switch / cancel / pause
+        // handling and [`APPROVAL_WAIT_TIMEOUT`] as native tools).
+        // Whether that call parks or records an immediate auto-allow
+        // is `cli_ask_disposition`'s call (AllowAll / Autonomous /
+        // headless auto-allow; otherwise it parks even in `Full`).
+        //
+        // Pause/cancel/kill-switch while parked propagate via `?`
+        // exactly as they do mid-spawn below: the approval row has
+        // already been decided/audited by the parking call, and the
+        // `execute_run` wrapper parks/fails/cancels the run.
+        //
+        // The approval arguments are a startup summary only — kind,
+        // program, cwd. Never the prompt text (which the resource
+        // match already consumed) and never env values.
+        if let Some(rule) = cli_permission_ask(bot, cfg.kind.as_str(), &program, &last_user) {
+            let disposition =
+                cli_ask_disposition(self.approval_policy_for(run.id), self.auto_allow());
+            let approval_arguments = serde_json::json!({
+                "kind": cfg.kind.as_str(),
+                "program": program,
+                "cwd": cwd.display().to_string(),
             });
-            ravenbot_db::queries::RunQueries::update(self.db.pool(), run).await?;
-            self.emit(StreamEvent::Status {
-                bot_id: bot.id,
-                thread_id: run.thread_id,
-                state: "done".to_string(),
-            });
-            return Err(RuntimeError::TaskFailed(blocked_reason));
+            let outcome = self
+                .request_approval_decision(
+                    run,
+                    bot,
+                    "cli_agent",
+                    &approval_arguments,
+                    ravenbot_skills::SkillRisk::High,
+                    None,
+                    matches!(disposition, CliAskDisposition::AutoAllow),
+                )
+                .await?;
+            match outcome {
+                ApprovalOutcome::Allowed => {}
+                ApprovalOutcome::Denied | ApprovalOutcome::TimedOut | ApprovalOutcome::Expired => {
+                    let outcome_word = match outcome {
+                        ApprovalOutcome::TimedOut => "approval timed out",
+                        ApprovalOutcome::Expired => "approval expired",
+                        _ => "approval denied",
+                    };
+                    let blocked_reason = format!(
+                        "permission rule asked for approval cli_agent (rule tool {:?}, pattern {:?}): \
+                         {outcome_word} for kind {:?} program {:?}; \
+                         the CLI agent was not started.",
+                        rule.tool,
+                        rule.pattern,
+                        cfg.kind.as_str(),
+                        program
+                    );
+                    return Err(self
+                        .fail_cli_permission_blocked(
+                            run,
+                            bot,
+                            cfg.kind.as_str(),
+                            &program,
+                            &cwd,
+                            "ask",
+                            &rule,
+                            blocked_reason,
+                        )
+                        .await);
+                }
+            }
         }
 
         self.emit(StreamEvent::Status {
@@ -8116,8 +8364,8 @@ impl Runtime {
         // tool calls inside that process — there is no native tool call here
         // for the risk-based Plan gate to refuse. Do not claim otherwise:
         // for CLI bots `plan_mode` is inert (permission *rules* still gate
-        // CLI startup inside `execute_cli_agent_run`, via
-        // `cli_permission_denied`, but that is Deny-only and is not Plan mode).
+        // CLI startup inside `execute_cli_agent_run` — Deny refuses, Ask
+        // parks on an approval card — but that is not Plan mode).
         if bot.engine == ravenbot_core::BotEngine::Cli {
             return self
                 .execute_cli_agent_run(run, &bot, &messages, &working_dirs, &memory_context)
@@ -20159,8 +20407,10 @@ mod approval_ladder_tests {
         assert!(cli_permission_denied(&bot, "custom", "fake-cli.sh", "deploy now").is_some());
         assert!(cli_permission_denied(&bot, "custom", "fake-cli.sh", "run deploy now").is_none());
 
-        // Deny beats Allow/Ask in any order (deny-first), while Ask or
-        // Allow alone never deny a CLI run in this MVP.
+        // Deny beats Allow/Ask in any order (deny-first: the CLI gate
+        // checks Deny before Ask), while Ask or Allow alone never
+        // *deny* a CLI run — Ask parks instead (see
+        // `cli_permission_ask` below).
         let deny = permission_rule("custom", "secret", PermissionRuleEffect::Deny);
         let ask = permission_rule("cli_agent", "secret", PermissionRuleEffect::Ask);
         let allow = permission_rule("*", "secret", PermissionRuleEffect::Allow);
@@ -20175,12 +20425,77 @@ mod approval_ladder_tests {
                 "a matching Deny must win over Ask/Allow regardless of order"
             );
         }
-        let bot = bot_with(vec![ask, allow]);
+        let bot = bot_with(vec![ask.clone(), allow]);
         assert_eq!(
             denied_tool(&bot, "custom", "fake-cli.sh", "the secret sauce"),
             None,
-            "Ask/Allow alone must not block a CLI run (Ask parking is a follow-up)"
+            "Ask/Allow alone must not deny a CLI run"
         );
+        // The same candidates/effect lookup finds the Ask rule (and
+        // only a matching one): kind-id and wildcard tools match, a
+        // non-matching pattern does not.
+        assert_eq!(
+            cli_permission_ask(&bot, "custom", "fake-cli.sh", "the secret sauce")
+                .map(|rule| rule.tool),
+            Some("cli_agent".to_string())
+        );
+        assert!(
+            cli_permission_ask(&bot, "custom", "fake-cli.sh", "hello").is_none(),
+            "a non-matching pattern must not ask"
+        );
+        let bot = bot_with(vec![permission_rule(
+            "opencode",
+            "",
+            PermissionRuleEffect::Ask,
+        )]);
+        assert!(cli_permission_ask(&bot, "custom", "/tmp/fake-cli.sh", "anything").is_none());
+        let bot = bot_with(vec![permission_rule(
+            "fake-cli.sh",
+            "",
+            PermissionRuleEffect::Ask,
+        )]);
+        assert!(cli_permission_ask(&bot, "custom", "/tmp/fake-cli.sh", "anything").is_some());
+    }
+
+    #[test]
+    fn cli_ask_disposition_parks_interactively_and_auto_allows_unattended() {
+        use super::CliAskDisposition::*;
+        // Interactive contexts park, even though a native `Full` bot
+        // would run free: Ask forces the card (mirrors the native
+        // `resolve_permission_gate` Ask branch).
+        assert_eq!(
+            cli_ask_disposition(None, false),
+            ParkForApproval,
+            "no policy + not headless parks"
+        );
+        assert_eq!(
+            cli_ask_disposition(Some(RunApprovalPolicy::Review), false),
+            ParkForApproval,
+            "Review parks for an answerable card"
+        );
+        // A per-run Review policy wins over process-global headless
+        // auto-allow, exactly like `auto_allow_for`.
+        assert_eq!(
+            cli_ask_disposition(Some(RunApprovalPolicy::Review), true),
+            ParkForApproval
+        );
+        // Unattended policies auto-allow (recorded by the parking call).
+        assert_eq!(
+            cli_ask_disposition(Some(RunApprovalPolicy::AllowAll), false),
+            AutoAllow
+        );
+        assert_eq!(
+            cli_ask_disposition(Some(RunApprovalPolicy::Autonomous), false),
+            AutoAllow,
+            "autonomous office nodes must not park the graph on a prompt-text Ask"
+        );
+        assert_eq!(
+            cli_ask_disposition(None, true),
+            AutoAllow,
+            "global headless auto-allow applies when no per-run policy overrides it"
+        );
+        // The reused native wait is the documented ten minutes.
+        assert_eq!(APPROVAL_WAIT_TIMEOUT, std::time::Duration::from_secs(600));
     }
 
     #[test]
