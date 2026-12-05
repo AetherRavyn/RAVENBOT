@@ -489,6 +489,39 @@ pub struct ThreadExportMessage {
     pub attachments: Vec<String>,
 }
 
+/// What a thread rewind would remove, computed before anything is touched
+/// ([`ThreadQueries::plan_thread_rewind`]). The Tauri command reverts files
+/// for `runs_to_remove` first and only then executes the truncation, so a
+/// file conflict leaves the transcript exactly as it was.
+#[derive(Debug, Clone)]
+pub struct ThreadRewindPlan {
+    /// The message the rewind keeps. Everything after it in the ordered
+    /// transcript is removed; the boundary itself always survives.
+    pub boundary_message_id: Uuid,
+    /// The boundary message's timestamp. Runs and pending items created
+    /// strictly after it belong to the undone future.
+    pub boundary_created_at: chrono::DateTime<chrono::Utc>,
+    /// Message ids after the boundary, in transcript order.
+    pub message_ids_to_remove: Vec<Uuid>,
+    /// Runs of this thread created after the boundary, oldest first.
+    pub runs_to_remove: Vec<Uuid>,
+    /// Pending approvals of this thread created after the boundary.
+    pub pending_approval_ids: Vec<String>,
+    /// Pending questions of this thread created after the boundary.
+    pub pending_question_ids: Vec<String>,
+    /// Context summaries of this thread created after the boundary. A
+    /// summary created after the boundary covers messages past it, so
+    /// keeping it would resurrect the undone future as context.
+    pub summary_ids_to_remove: Vec<String>,
+}
+
+/// Counts from an executed rewind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRewind {
+    pub messages_removed: u64,
+    pub runs_removed: u64,
+}
+
 /// Thread-related queries
 pub struct ThreadQueries;
 
@@ -911,6 +944,257 @@ impl ThreadQueries {
         }
         tx.commit().await?;
         Ok(thread)
+    }
+
+    /// Parse a stored timestamp for rewind comparisons. Rows are written
+    /// either as RFC 3339 (the domain `to_rfc3339` form) or by SQL defaults
+    /// as `YYYY-MM-DD HH:MM:SS`; a plain string comparison would order
+    /// those two forms against each other wrongly, so pending rows are
+    /// filtered on the parsed instant instead. Unparseable values are
+    /// treated as "not after the boundary" and kept.
+    fn rewind_parse_ts(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .ok()
+            .or_else(|| {
+                chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
+                    .ok()
+                    .map(|dt| dt.and_utc())
+            })
+    }
+
+    /// Load everything a rewind of `thread_id` back to (and keeping)
+    /// `up_to_message_id` would remove, without deleting anything.
+    ///
+    /// Runs have no message foreign key, so membership in the undone
+    /// future is temporal: a run belongs to it when it was created after
+    /// the boundary message. That includes the run answering the boundary
+    /// message itself when the boundary is a user turn — rewinding to a
+    /// question undoes its answer. Pending approvals/questions are
+    /// likewise selected by creation time; decided rows are history and
+    /// stay.
+    pub async fn plan_thread_rewind(
+        pool: &SqlitePool,
+        thread_id: Uuid,
+        up_to_message_id: Uuid,
+    ) -> Result<ThreadRewindPlan, sqlx::Error> {
+        Self::get(pool, thread_id)
+            .await?
+            .ok_or_else(|| Self::validation_error("Thread not found."))?;
+        let messages = MessageQueries::list_by_thread(pool, thread_id).await?;
+        let position = messages
+            .iter()
+            .position(|message| message.id == up_to_message_id)
+            .ok_or_else(|| {
+                Self::validation_error("That message does not belong to this thread.")
+            })?;
+        let boundary_created_at = messages[position].created_at;
+        let message_ids_to_remove: Vec<Uuid> = messages[position + 1..]
+            .iter()
+            .map(|message| message.id)
+            .collect();
+
+        let runs = RunQueries::list_by_thread(pool, thread_id).await?;
+        let runs_to_remove: Vec<Uuid> = runs
+            .iter()
+            .filter(|run| run.created_at > boundary_created_at)
+            .map(|run| run.id)
+            .collect();
+
+        let after_boundary = |rows: Vec<(String, String)>| -> Vec<String> {
+            rows.into_iter()
+                .filter(|(_, created_at)| {
+                    Self::rewind_parse_ts(created_at)
+                        .map(|ts| ts > boundary_created_at)
+                        .unwrap_or(false)
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+
+        let approval_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, created_at FROM approvals
+             WHERE thread_id = ? AND status = 'pending'",
+        )
+        .bind(thread_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        let pending_approval_ids = after_boundary(approval_rows);
+
+        let question_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, created_at FROM questions
+             WHERE thread_id = ? AND status = 'pending'",
+        )
+        .bind(thread_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        let pending_question_ids = after_boundary(question_rows);
+
+        let summary_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, created_at FROM context_summaries WHERE thread_id = ?")
+                .bind(thread_id.to_string())
+                .fetch_all(pool)
+                .await?;
+        let summary_ids_to_remove = after_boundary(summary_rows);
+
+        Ok(ThreadRewindPlan {
+            boundary_message_id: up_to_message_id,
+            boundary_created_at,
+            message_ids_to_remove,
+            runs_to_remove,
+            pending_approval_ids,
+            pending_question_ids,
+            summary_ids_to_remove,
+        })
+    }
+
+    /// Delete from `table` the rows whose `column` is in `ids`, chunked so
+    /// a long transcript cannot blow past SQLite's bound-parameter limit.
+    /// `table`/`column` are compile-time literals at every call site.
+    async fn delete_by_ids(
+        connection: &mut sqlx::SqliteConnection,
+        table: &str,
+        column: &str,
+        ids: &[String],
+    ) -> Result<u64, sqlx::Error> {
+        let mut removed = 0u64;
+        for chunk in ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!("DELETE FROM {table} WHERE {column} IN ({placeholders})");
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in chunk {
+                query = query.bind(id);
+            }
+            removed += query.execute(&mut *connection).await?.rows_affected();
+        }
+        Ok(removed)
+    }
+
+    /// Execute a rewind planned by [`Self::plan_thread_rewind`] in one
+    /// transaction and return what was removed.
+    ///
+    /// Deletions are by the plan's explicit id lists, never by re-deriving
+    /// "after the boundary" from timestamps inside the transaction. The
+    /// boundary is re-verified as the transaction's first step, so a plan
+    /// gone stale (boundary deleted or moved to another thread since
+    /// planning) fails having deleted nothing.
+    ///
+    /// Reactions have no message foreign key and are cleared first (as in
+    /// `delete`); the messages FTS table cleans itself up via its delete
+    /// trigger. Runs are deleted because they are part of the undone
+    /// future — a kept run would resurrect in the runs list pointing at a
+    /// transcript that no longer contains its work. Child runs in other
+    /// threads (delegation) that reference a removed parent through
+    /// `parent_run_id` are detached (`NULL`) first, since that reference
+    /// has no `ON DELETE` action and would otherwise block the delete.
+    /// `file_changes` journal rows and decided approvals/questions are
+    /// deliberately kept: they are history, have no foreign key to runs,
+    /// and deleting them would erase the record of what was reverted.
+    pub async fn execute_thread_rewind(
+        pool: &SqlitePool,
+        thread_id: Uuid,
+        plan: &ThreadRewindPlan,
+    ) -> Result<ThreadRewind, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+
+        let boundary_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE id = ? AND thread_id = ?")
+                .bind(plan.boundary_message_id.to_string())
+                .bind(thread_id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        if boundary_count == 0 {
+            return Err(Self::validation_error(
+                "That message does not belong to this thread.",
+            ));
+        }
+
+        let message_ids: Vec<String> = plan
+            .message_ids_to_remove
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let run_ids: Vec<String> = plan
+            .runs_to_remove
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+
+        Self::delete_by_ids(&mut *tx, "message_reactions", "message_id", &message_ids).await?;
+        let messages_removed =
+            Self::delete_by_ids(&mut *tx, "messages", "id", &message_ids).await?;
+        Self::delete_by_ids(&mut *tx, "approvals", "id", &plan.pending_approval_ids).await?;
+        Self::delete_by_ids(&mut *tx, "questions", "id", &plan.pending_question_ids).await?;
+        Self::delete_by_ids(
+            &mut *tx,
+            "context_summaries",
+            "id",
+            &plan.summary_ids_to_remove,
+        )
+        .await?;
+
+        // Clear the thread's context pointers if they referenced anything
+        // just deleted. The NOT IN subqueries also self-heal a pointer
+        // left dangling by any earlier partial cleanup.
+        sqlx::query(
+            "UPDATE threads SET context_summary_id = NULL
+             WHERE id = ?
+               AND context_summary_id IS NOT NULL
+               AND context_summary_id NOT IN (
+                   SELECT id FROM context_summaries WHERE thread_id = ?
+               )",
+        )
+        .bind(thread_id.to_string())
+        .bind(thread_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE threads SET context_floor_message_id = NULL
+             WHERE id = ?
+               AND context_floor_message_id IS NOT NULL
+               AND context_floor_message_id NOT IN (
+                   SELECT id FROM messages WHERE thread_id = ?
+               )",
+        )
+        .bind(thread_id.to_string())
+        .bind(thread_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        // Detach child runs (possibly in other threads) of removed runs
+        // before deleting the parents they reference.
+        for chunk in run_ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "UPDATE runs SET parent_run_id = NULL WHERE parent_run_id IN ({placeholders})"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in chunk {
+                query = query.bind(id);
+            }
+            query.execute(&mut *tx).await?;
+        }
+
+        Self::delete_by_ids(&mut *tx, "run_actors", "run_id", &run_ids).await?;
+        let runs_removed = Self::delete_by_ids(&mut *tx, "runs", "id", &run_ids).await?;
+
+        sqlx::query("UPDATE threads SET updated_at = ? WHERE id = ?")
+            .bind(Utc::now().to_rfc3339())
+            .bind(thread_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(ThreadRewind {
+            messages_removed,
+            runs_removed,
+        })
     }
 }
 
@@ -1609,6 +1893,34 @@ impl RunQueries {
             }
             None => Ok(None),
         }
+    }
+
+    /// All runs belonging to one thread, oldest first.
+    ///
+    /// Used by thread rewind to find the runs that belong to the future
+    /// being undone. Rows are reloaded through `get` so the row-to-domain
+    /// conversion stays in exactly one place; this runs on a destructive
+    /// operator action, not a hot path.
+    pub async fn list_by_thread(
+        pool: &SqlitePool,
+        thread_id: Uuid,
+    ) -> Result<Vec<ravenbot_core::Run>, sqlx::Error> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM runs WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(thread_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        let mut runs = Vec::with_capacity(rows.len());
+        for (id,) in rows {
+            let Some(run_id) = Uuid::parse_str(&id).ok() else {
+                continue;
+            };
+            if let Some(run) = Self::get(pool, run_id).await? {
+                runs.push(run);
+            }
+        }
+        Ok(runs)
     }
 
     /// Park runs that were active when the process quit so startup can resume
@@ -15457,6 +15769,19 @@ mod thread_fork_export_import_tests {
         (bot, thread)
     }
 
+    async fn run_at(
+        pool: &SqlitePool,
+        bot_id: Uuid,
+        thread_id: Uuid,
+        seconds: i64,
+    ) -> ravenbot_core::Run {
+        let mut run = ravenbot_core::Run::new(bot_id, thread_id);
+        run.created_at = at(seconds);
+        run.updated_at = at(seconds);
+        RunQueries::insert(pool, &run).await.expect("run");
+        run
+    }
+
     #[tokio::test]
     async fn fork_copies_a_subset_with_new_ids_lineage_and_remapped_replies() {
         let pool = db().await;
@@ -15789,5 +16114,300 @@ mod thread_fork_export_import_tests {
         assert!(ThreadQueries::import_thread(&pool, too_many).await.is_err());
 
         assert_eq!(thread_count().await, before, "failed imports write nothing");
+    }
+
+    #[tokio::test]
+    async fn rewind_keeps_the_boundary_and_removes_the_undone_future() {
+        let pool = db().await;
+        let (bot, thread) = bot_and_thread(&pool, "Rewind me").await;
+
+        let mut first = ravenbot_core::Message::user(thread.id, "first question");
+        first.created_at = at(0);
+        let mut answer = ravenbot_core::Message::assistant(thread.id, "first answer");
+        answer.created_at = at(10);
+        // The boundary: rewinding to here keeps this message and undoes
+        // everything after it, including the run that answers it.
+        let mut follow_up = ravenbot_core::Message::user(thread.id, "follow up");
+        follow_up.created_at = at(20);
+        let mut second_answer = ravenbot_core::Message::assistant(thread.id, "second answer");
+        second_answer.created_at = at(30);
+        let mut third_question = ravenbot_core::Message::user(thread.id, "third question");
+        third_question.created_at = at(40);
+        let mut third_answer = ravenbot_core::Message::assistant(thread.id, "third answer");
+        third_answer.created_at = at(50);
+        for message in [
+            &first,
+            &answer,
+            &follow_up,
+            &second_answer,
+            &third_question,
+            &third_answer,
+        ] {
+            MessageQueries::insert(&pool, message)
+                .await
+                .expect("message");
+        }
+        ReactionQueries::toggle(&pool, answer.id, "👍")
+            .await
+            .expect("reaction on kept message");
+        ReactionQueries::toggle(&pool, third_answer.id, "👍")
+            .await
+            .expect("reaction on removed message");
+
+        let early_run = run_at(&pool, bot.id, thread.id, 5).await;
+        let boundary_run = run_at(&pool, bot.id, thread.id, 21).await;
+        let late_run = run_at(&pool, bot.id, thread.id, 25).await;
+        let later_run = run_at(&pool, bot.id, thread.id, 45).await;
+
+        // A neighbouring thread with its own message and run: the rewind
+        // must never reach across into it.
+        let other_thread = ravenbot_core::Thread::new(bot.id, "Other");
+        ThreadQueries::create(&pool, &other_thread)
+            .await
+            .expect("other thread");
+        let mut other_message = ravenbot_core::Message::user(other_thread.id, "unrelated");
+        other_message.created_at = at(30);
+        MessageQueries::insert(&pool, &other_message)
+            .await
+            .expect("other message");
+        let other_run = run_at(&pool, bot.id, other_thread.id, 35).await;
+
+        // A delegated child run in its own thread, parented on a run that
+        // the rewind removes.
+        let child_thread = ravenbot_core::Thread::new(bot.id, "Child");
+        ThreadQueries::create(&pool, &child_thread)
+            .await
+            .expect("child thread");
+        let mut child_run = ravenbot_core::Run::new(bot.id, child_thread.id);
+        child_run.parent_run_id = Some(late_run.id);
+        child_run.created_at = at(26);
+        child_run.updated_at = at(26);
+        RunQueries::insert(&pool, &child_run)
+            .await
+            .expect("child run");
+
+        // Pending items before the boundary stay; pending items after it
+        // go; a decided item after it is history and stays.
+        let approval_before = Uuid::new_v4();
+        let approval_after = Uuid::new_v4();
+        let approval_decided_after = Uuid::new_v4();
+        for (id, run_id, status, seconds) in [
+            (approval_before, early_run.id, "pending", 8),
+            (approval_after, late_run.id, "pending", 26),
+            (approval_decided_after, late_run.id, "approved", 27),
+        ] {
+            sqlx::query(
+                "INSERT INTO approvals (id, bot_id, thread_id, run_id, tool_name, status, created_at)
+                 VALUES (?, ?, ?, ?, 'write_file', ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(bot.id.to_string())
+            .bind(thread.id.to_string())
+            .bind(run_id.to_string())
+            .bind(status)
+            .bind(at(seconds).to_rfc3339())
+            .execute(&pool)
+            .await
+            .expect("approval");
+        }
+        let question_before = Uuid::new_v4();
+        let question_after = Uuid::new_v4();
+        for (id, run_id, seconds) in [
+            (question_before, early_run.id, 9),
+            (question_after, late_run.id, 28),
+        ] {
+            sqlx::query(
+                "INSERT INTO questions (id, bot_id, thread_id, run_id, question, status, created_at)
+                 VALUES (?, ?, ?, ?, 'Which path?', 'pending', ?)",
+            )
+            .bind(id.to_string())
+            .bind(bot.id.to_string())
+            .bind(thread.id.to_string())
+            .bind(run_id.to_string())
+            .bind(at(seconds).to_rfc3339())
+            .execute(&pool)
+            .await
+            .expect("question");
+        }
+
+        // A context summary covering the undone future, pointed at by the
+        // thread row.
+        let summary_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO context_summaries
+                 (id, thread_id, through_message_id, summary, token_estimate, model, created_at)
+             VALUES (?, ?, ?, 'handoff', 10, 'test-model', ?)",
+        )
+        .bind(summary_id.to_string())
+        .bind(thread.id.to_string())
+        .bind(third_answer.id.to_string())
+        .bind(at(46).to_rfc3339())
+        .execute(&pool)
+        .await
+        .expect("summary");
+        sqlx::query(
+            "UPDATE threads SET context_summary_id = ?, context_floor_message_id = ? WHERE id = ?",
+        )
+        .bind(summary_id.to_string())
+        .bind(third_answer.id.to_string())
+        .bind(thread.id.to_string())
+        .execute(&pool)
+        .await
+        .expect("point thread at summary");
+
+        // A boundary from another thread (or nowhere) is an error and
+        // removes nothing.
+        assert!(
+            ThreadQueries::plan_thread_rewind(&pool, thread.id, other_message.id)
+                .await
+                .is_err()
+        );
+        assert!(
+            ThreadQueries::plan_thread_rewind(&pool, thread.id, Uuid::new_v4())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            MessageQueries::list_by_thread(&pool, thread.id)
+                .await
+                .expect("messages after failed plans")
+                .len(),
+            6
+        );
+
+        let plan = ThreadQueries::plan_thread_rewind(&pool, thread.id, follow_up.id)
+            .await
+            .expect("plan rewind");
+        assert_eq!(plan.boundary_message_id, follow_up.id);
+        assert_eq!(
+            plan.message_ids_to_remove,
+            vec![second_answer.id, third_question.id, third_answer.id]
+        );
+        assert_eq!(
+            plan.runs_to_remove,
+            vec![boundary_run.id, late_run.id, later_run.id]
+        );
+        assert_eq!(plan.pending_approval_ids, vec![approval_after.to_string()]);
+        assert_eq!(plan.pending_question_ids, vec![question_after.to_string()]);
+        assert_eq!(plan.summary_ids_to_remove, vec![summary_id.to_string()]);
+
+        let outcome = ThreadQueries::execute_thread_rewind(&pool, thread.id, &plan)
+            .await
+            .expect("execute rewind");
+        assert_eq!(outcome.messages_removed, 3);
+        assert_eq!(outcome.runs_removed, 3);
+
+        let remaining = MessageQueries::list_by_thread(&pool, thread.id)
+            .await
+            .expect("messages after rewind");
+        let remaining_ids: Vec<Uuid> = remaining.iter().map(|message| message.id).collect();
+        assert_eq!(
+            remaining_ids,
+            vec![first.id, answer.id, follow_up.id],
+            "boundary kept, earlier intact, later gone"
+        );
+        assert_eq!(remaining[1].reactions, vec!["👍".to_string()]);
+
+        let orphan_reactions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM message_reactions WHERE message_id = ?")
+                .bind(third_answer.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("orphan reactions");
+        assert_eq!(orphan_reactions, 0);
+
+        let remaining_runs = RunQueries::list_by_thread(&pool, thread.id)
+            .await
+            .expect("runs after rewind");
+        assert_eq!(
+            remaining_runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+            vec![early_run.id],
+            "only the pre-boundary run survives"
+        );
+
+        let pending_approvals: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM approvals WHERE thread_id = ? AND status = 'pending'",
+        )
+        .bind(thread.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("pending approvals");
+        assert_eq!(pending_approvals, 1, "pre-boundary pending approval kept");
+        let decided_approvals: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM approvals WHERE thread_id = ? AND status = 'approved'",
+        )
+        .bind(thread.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("decided approvals");
+        assert_eq!(decided_approvals, 1, "decided approval is kept history");
+        let pending_questions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM questions WHERE thread_id = ? AND status = 'pending'",
+        )
+        .bind(thread.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("pending questions");
+        assert_eq!(pending_questions, 1);
+        let _ = (approval_before, question_before);
+
+        let summaries: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM context_summaries WHERE thread_id = ?")
+                .bind(thread.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("summaries");
+        assert_eq!(summaries, 0);
+        let summary_ptr: Option<String> =
+            sqlx::query_scalar("SELECT context_summary_id FROM threads WHERE id = ?")
+                .bind(thread.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("thread summary pointer");
+        assert_eq!(summary_ptr, None);
+        let floor_ptr: Option<String> =
+            sqlx::query_scalar("SELECT context_floor_message_id FROM threads WHERE id = ?")
+                .bind(thread.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("thread floor pointer");
+        assert_eq!(floor_ptr, None);
+
+        // The delegated child survives, detached from its removed parent;
+        // the neighbouring thread is untouched.
+        let reloaded_child = RunQueries::get(&pool, child_run.id)
+            .await
+            .expect("child run lookup")
+            .expect("child run kept");
+        assert_eq!(reloaded_child.parent_run_id, None);
+        assert!(RunQueries::get(&pool, other_run.id)
+            .await
+            .expect("other run lookup")
+            .is_some());
+
+        // A plan whose boundary was deleted after planning fails in
+        // execute having deleted nothing further.
+        let stale = ThreadQueries::plan_thread_rewind(&pool, thread.id, answer.id)
+            .await
+            .expect("stale plan");
+        MessageQueries::delete(&pool, answer.id)
+            .await
+            .expect("delete boundary");
+        assert!(
+            ThreadQueries::execute_thread_rewind(&pool, thread.id, &stale)
+                .await
+                .is_err()
+        );
+        let after_stale = MessageQueries::list_by_thread(&pool, thread.id)
+            .await
+            .expect("messages after stale execute");
+        assert_eq!(
+            after_stale
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            vec![first.id, follow_up.id],
+            "failed execute deleted nothing"
+        );
     }
 }

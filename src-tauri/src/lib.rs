@@ -6844,6 +6844,88 @@ async fn import_thread(
         .map_err(|e| e.to_string())
 }
 
+/// Step-undo a thread: keep everything up to and including
+/// `up_to_message_id`, and remove the messages after it together with the
+/// runs, pending approvals/questions and context summaries that belong
+/// to that undone future.
+///
+/// Ordering is deliberate. When `revert_files` is set, the after-boundary
+/// runs' files are reverted first — newest run first, so a path written
+/// by several undone runs unwinds in reverse — and only then is any row
+/// deleted. If a revert conflicts (the snapshot layer reports blocked or
+/// skipped paths without `force`), the command fails with that conflict
+/// and the transcript is untouched: the conversation still describes the
+/// files as they are. Runs already reverted during the failed attempt
+/// stay reverted; resolving the conflict and retrying re-runs the whole
+/// rewind. Note the snapshot journal counts any later run's write to a
+/// path as a conflict for an earlier run, so a rewind spanning several
+/// runs that wrote the same file stops at that earlier run even though
+/// the later runs were already reverted.
+///
+/// Returns `{ "messages_removed": n, "files_reverted_runs": m }`.
+/// `files_reverted_runs` counts only runs that had a file snapshot and
+/// reverted cleanly; a run without a snapshot wrote no snapshotted files
+/// and is skipped, not an error.
+#[tauri::command]
+async fn rewind_thread(
+    state: State<'_, AppState>,
+    thread_id: Uuid,
+    up_to_message_id: Uuid,
+    revert_files: bool,
+) -> Result<serde_json::Value, String> {
+    ensure_owner(&state.role, "rewind threads")?;
+    let plan = ravenbot_db::queries::ThreadQueries::plan_thread_rewind(
+        state.db.pool(),
+        thread_id,
+        up_to_message_id,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let mut files_reverted_runs: u64 = 0;
+    if revert_files {
+        for run_id in plan.runs_to_remove.iter().rev() {
+            let has_snapshot =
+                ravenbot_db::queries::SnapshotQueries::for_run(state.db.pool(), *run_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some();
+            if !has_snapshot {
+                continue;
+            }
+            let report = ravenbot_runtime::snapshot::revert_run(&state.db, *run_id, false)
+                .await
+                .map_err(|error| error.to_string())?;
+            if report.blocked() || !report.skipped.is_empty() {
+                let conflict = report.conflicts.first().or_else(|| report.skipped.first());
+                return Err(match conflict {
+                    Some(conflict) => format!(
+                        "Could not rewind files for run {run_id}: {}: {}. The thread was not rewound.",
+                        conflict.path, conflict.reason
+                    ),
+                    None => format!(
+                        "Could not rewind files for run {run_id}. The thread was not rewound."
+                    ),
+                });
+            }
+            files_reverted_runs += 1;
+        }
+    }
+
+    let outcome = ravenbot_db::queries::ThreadQueries::execute_thread_rewind(
+        state.db.pool(),
+        thread_id,
+        &plan,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    Ok(serde_json::json!({
+        "messages_removed": outcome.messages_removed,
+        "files_reverted_runs": files_reverted_runs,
+    }))
+}
+
 #[tauri::command]
 async fn list_messages(
     state: State<'_, AppState>,
@@ -26236,6 +26318,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
         create_thread,
         list_threads,
         fork_thread,
+        rewind_thread,
         export_thread,
         import_thread,
         list_messages,

@@ -239,6 +239,15 @@ pub struct BotConfig {
     /// Omitted when false so existing signed bundles keep their canonical shape.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hosted_web_search: bool,
+    /// Hard read-only Plan mode for *native* bot runs: only tools whose
+    /// resolved `SkillRisk` is `ReadOnly` may execute; everything else is
+    /// refused before execution (see the runtime's native tool gate).
+    /// Config-only — no tool can toggle it, so the model cannot escape it.
+    /// CLI-engine bots are not gated by this flag (the external CLI has its
+    /// own modes). Omitted when false so existing signed bundles keep their
+    /// canonical shape, like `hosted_web_search` above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_mode: bool,
     /// Project folder this agent works in (None = inherit the office/channel).
     #[serde(default)]
     pub working_folder: Option<String>,
@@ -272,6 +281,7 @@ impl Default for BotConfig {
             auto_read: false,
             host_control: false,
             hosted_web_search: false,
+            plan_mode: false,
             working_folder: None,
             job_id: None,
             permission_rules: Vec::new(),
@@ -478,6 +488,49 @@ mod tests {
         assert_eq!(value["hosted_web_search"], true);
         let restored: BotConfig = serde_json::from_value(value).expect("enabled round trip");
         assert!(restored.hosted_web_search);
+    }
+
+    #[test]
+    fn plan_mode_defaults_off_without_changing_legacy_config_json() {
+        // Legacy config JSON has no `plan_mode` key: it decodes to false and
+        // re-serializes unchanged (the default-off field is omitted).
+        let legacy = serde_json::json!({
+            "model_provider": "openrouter",
+            "model_id": "anthropic/claude-3-5-sonnet",
+            "fallback_provider": null,
+            "fallback_model": null,
+            "sandbox_tier": "os_level",
+            "max_tokens": 4096,
+            "temperature": serde_json::json!(0.7_f32),
+            "custom_prompt": null,
+            "max_tool_rounds": null,
+            "voice_id": null,
+            "auto_read": false,
+            "host_control": false,
+            "working_folder": null,
+            "job_id": null
+        });
+        let decoded: BotConfig = serde_json::from_value(legacy.clone()).expect("legacy config");
+        assert!(!decoded.plan_mode);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("serialized legacy config"),
+            legacy,
+            "the default-off field must not alter signed bundle canonicalization"
+        );
+        assert!(!BotConfig::default().plan_mode);
+        assert!(serde_json::to_value(BotConfig::default())
+            .expect("default config")
+            .get("plan_mode")
+            .is_none());
+
+        let enabled = BotConfig {
+            plan_mode: true,
+            ..BotConfig::default()
+        };
+        let value = serde_json::to_value(&enabled).expect("enabled config");
+        assert_eq!(value["plan_mode"], true);
+        let restored: BotConfig = serde_json::from_value(value).expect("enabled round trip");
+        assert!(restored.plan_mode);
     }
 
     #[test]

@@ -45,6 +45,7 @@
     FolderTree,
     KeyRound,
     Loader2,
+    ListChecks,
   } from "@lucide/svelte";
 
   interface Props {
@@ -97,6 +98,9 @@
     permissionRules = permissionRules.filter((_, i) => i !== index);
   }
 
+  // Plan mode: read-only. Mutating tools are refused by the harness and the
+  // model only produces a plan. Stored as `config.plan_mode`.
+  let planMode = $state(false);
   let fallbackProvider = $state("");
   let maxToolRounds = $state(12);
   // Voice & auto-read (per-bot TTS voice)
@@ -582,6 +586,7 @@
         auto_read: autoRead,
         hosted_web_search: hostedSearchSupported && hostedSearch,
         host_control: hostControl,
+        plan_mode: planMode,
         working_folder: workingFolder.trim() || null,
       },
       // An empty list means "not narrowed", which is the default for an agent
@@ -674,7 +679,7 @@
     JSON.stringify({
       name, description, avatarUrl, avatarStyle,
       modelProvider, modelId, temperature, maxTokens,
-      customPrompt, isOrchestrator, approvalMode, permissionRules,
+      customPrompt, isOrchestrator, approvalMode, planMode, permissionRules,
       fallbackProvider, maxToolRounds, sandboxTier,
       voiceId, autoRead, hostedSearch, hostControl, workingFolder,
       engine, cliKind, cliCommand, cliArgs, cliWorkingDir, cliTimeoutSecs, cliTrustedHost, cliEnv, cliEnvText,
@@ -727,6 +732,9 @@
       voiceId = bot.config?.voice_id || "default";
       autoRead = Boolean(bot.config?.auto_read);
       hostControl = Boolean(bot.config?.host_control);
+      // Local assignment from `bot` only — never read `planMode` back here,
+      // or this effect would depend on the state it writes and loop.
+      planMode = Boolean((bot.config as any)?.plan_mode);
       workingFolder = bot.config?.working_folder || "";
       // Execution engine + CLI config
       engine = bot.engine === "cli" ? "cli" : "native";
@@ -1499,6 +1507,26 @@
                   <span>{sandboxReport.note}</span>
                 </div>
               {/if}
+            </div>
+
+            <!-- Plan mode: read-only, mutating tools refused by the harness -->
+            <div class="p-3.5 rounded-2xl border border-[var(--hairline)] bg-[var(--surface-1)]/80 space-y-2">
+              <div class="flex items-center gap-1.5 font-bold text-xs text-[var(--text-primary)]">
+                <ListChecks class="size-3.5 text-[var(--brand-text)]" />
+                {t("bot.planModeTitle")}
+              </div>
+              <label for="bot-plan-mode" class="flex items-start gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  id="bot-plan-mode"
+                  type="checkbox"
+                  bind:checked={planMode}
+                  class="mt-0.5 accent-[var(--brand)]"
+                />
+                <span>{t("bot.planModeEnable")}</span>
+              </label>
+              <p class="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                {t("bot.planModeHint")}
+              </p>
             </div>
 
             <!-- Permission rules: per-tool allow / ask / deny patterns -->

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, type Snippet } from "svelte";
-  import { Check, Copy, Reply, SmilePlus } from "@lucide/svelte";
+  import { Check, Copy, History, Reply, SmilePlus } from "@lucide/svelte";
   import { t } from "$lib/i18n";
   import { REACTION_PALETTE } from "$lib/chat/reactions";
   import type { ReplyQuote } from "$lib/chat/replies";
@@ -84,6 +84,8 @@
     replyTo?: ReplyQuote | null;
     /** Start a reply to this row; absent hides the Reply control. */
     onReply?: () => void;
+    /** Rewind the thread to this row; absent hides the Rewind control. */
+    onRewind?: () => void;
     /** Scroll to the quoted message. */
     onJumpToReply?: (id: string) => void;
     /** Persisted emoji reactions, oldest first. */
@@ -133,6 +135,7 @@
     isError = false,
     replyTo = null,
     onReply,
+    onRewind,
     onJumpToReply,
     reactions = [],
     onReact,
@@ -361,6 +364,17 @@
             onclick={onReply}
           >
             <Reply class="size-3" strokeWidth={1.8} />
+          </button>
+        {/if}
+        {#if onRewind}
+          <button
+            type="button"
+            class="message-action-button"
+            aria-label={t("thread.rewindToHere")}
+            title={t("thread.rewindToHere")}
+            onclick={onRewind}
+          >
+            <History class="size-3" strokeWidth={1.8} />
           </button>
         {/if}
         {#if text.trim()}

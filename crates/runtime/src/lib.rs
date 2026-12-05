@@ -566,6 +566,68 @@ fn resolve_permission_gate(
     }
 }
 
+/// System-prompt block appended for a Plan-mode bot (native runs only).
+///
+/// This is instruction, not enforcement: the hard gate is
+/// [`plan_mode_refusal`] in the native approval pass, which refuses
+/// non-`ReadOnly` calls before execution even if the model ignores this.
+const PLAN_MODE_PROMPT: &str = "\
+## Plan mode (read-only — hard limit)\n\
+- This bot is in Plan mode: it is read-only and must not change anything. \
+Produce a plan or recommendation and finish; do not act on it.\n\
+- You may read, search, and inspect (files, code search, trees, session/memory \
+recall, and other read-only tools). Do not attempt edits, writes, commands that \
+mutate state, sending/delegating work to other agents, or any other non-read-only \
+tool — the runtime will refuse them before execution and nothing will change.\n\
+- Plan mode is bot configuration. No tool call can turn it off, and asking for \
+approval cannot authorize a mutating call in Plan mode.\n\
+- End your turn with the plan/recommendation: what you found, the steps you \
+propose, and what remains for a non-Plan run to execute.";
+
+/// Model-visible refusal for a tool call blocked by Plan mode, if any.
+///
+/// Plan mode is a hard, config-only gate (`bot.config.plan_mode`, read once
+/// per run after the bot is loaded): the model has no tool that can toggle
+/// it. When it is on, only tools whose *resolved* risk
+/// ([`SkillRisk::ReadOnly`] via `resolve_tool_risk`, which fails closed to
+/// `High` for unknown/MCP-dynamic tools) may execute. `delegate` is blocked
+/// explicitly as well as by its `High` resolved risk: delegation would hand
+/// the work to another bot that is not bound by this bot's read-only limit.
+/// Shell writes therefore block (shell resolves `High`), and so does every
+/// `Low` tool (e.g. `memory_save`); a nominally read-only shell investigation
+/// passes only insofar as its resolved risk is `ReadOnly`.
+fn plan_mode_refusal(
+    plan_mode: bool,
+    tool_name: &str,
+    risk: ravenbot_skills::SkillRisk,
+) -> Option<String> {
+    if !plan_mode {
+        return None;
+    }
+    if tool_name == "delegate" {
+        return Some(format!(
+            "Plan mode is on for this bot: it is read-only, so `{tool_name}` was \
+             refused before execution and nothing was changed. Delegation is \
+             blocked in Plan mode because the delegated bot could act beyond \
+             this bot's read-only limit. Do not retry delegating or any other \
+             mutating call; use read-only tools to read, search, and inspect, \
+             then finish with a plan/recommendation instead of acting. Plan mode \
+             is bot configuration and cannot be turned off by a tool call."
+        ));
+    }
+    if matches!(risk, ravenbot_skills::SkillRisk::ReadOnly) {
+        return None;
+    }
+    Some(format!(
+        "Plan mode is on for this bot: it is read-only, so `{tool_name}` was \
+         refused before execution and nothing was changed. Only read-only tools \
+         may run in Plan mode — read, search, and inspect. Do not retry this or \
+         any other mutating call; finish with a plan/recommendation instead of \
+         acting. Plan mode is bot configuration and cannot be turned off by a \
+         tool call."
+    ))
+}
+
 /// Find a `Deny` permission rule matching a CLI-agent invocation.
 ///
 /// The CLI path has no native tool call, so a rule is matched against
@@ -7931,6 +7993,10 @@ impl Runtime {
             .await?
             .ok_or_else(|| RuntimeError::TaskFailed("Bot not found".to_string()))?;
         let (input_price, output_price) = Self::model_pricing(&bot);
+        // Plan mode is config-only and read once per run, right after the bot
+        // load: no tool can toggle it mid-run, so a model cannot escape it.
+        // It gates only the native tool loop below; see the CLI dispatch note.
+        let plan_mode = bot.config.plan_mode;
         // Resolve and persist the search choice before the first model call so
         // bot-setting edits cannot change a queued, paused, or resumed run.
         let hosted_web_search = match run.hosted_web_search {
@@ -8044,6 +8110,14 @@ impl Runtime {
                 .unwrap_or_default()
         };
 
+        // Plan mode (`plan_mode` above) is deliberately NOT enforced on this
+        // dispatch: a CLI-engine bot hands the whole turn to an external CLI
+        // process, which has its own permission/plan modes and makes its own
+        // tool calls inside that process — there is no native tool call here
+        // for the risk-based Plan gate to refuse. Do not claim otherwise:
+        // for CLI bots `plan_mode` is inert (permission *rules* still gate
+        // CLI startup inside `execute_cli_agent_run`, via
+        // `cli_permission_denied`, but that is Deny-only and is not Plan mode).
         if bot.engine == ravenbot_core::BotEngine::Cli {
             return self
                 .execute_cli_agent_run(run, &bot, &messages, &working_dirs, &memory_context)
@@ -8939,6 +9013,16 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
             context_parts.push(memory_context.clone());
         }
 
+        // Plan mode instruction goes last so it overrides anything above it
+        // that presupposes acting (tool discipline, workflow guides, and the
+        // office handoff's "update Shared/STATUS.md" step). The hard gate is
+        // `plan_mode_refusal` in the approval pass; this only tells the model
+        // up front what will happen and what to do instead. Simple-conversation
+        // turns returned earlier and never reach here, tools or not.
+        if plan_mode {
+            context_parts.push(PLAN_MODE_PROMPT.to_string());
+        }
+
         let full_system = if context_parts.is_empty() {
             system_prompt.to_string()
         } else {
@@ -9812,6 +9896,49 @@ Use real data only, label units, start bar charts at zero, and keep one idea per
                     PermissionGate::NeedsApproval => true,
                     PermissionGate::RunWithoutApproval => false,
                 };
+                // ── Plan-mode gate ──────────────────────────────────────
+                // Order in this approval pass is deliberate and hard-first:
+                //   1. forbidden (root/machine destruction) — never approvable;
+                //   2. dangerous/critical classification (blocks outright in
+                //      interactive policies, parks as critical in autonomous
+                //      office runs);
+                //   3. permission rules above (Deny blocks here; Allow/Ask
+                //      only steer the approval ladder);
+                //   4. this Plan gate;
+                //   5. the approval card (`request_approval` below).
+                // Placing Plan after the hard checks keeps their more precise
+                // refusal reasons first, and Deny-vs-Plan is moot (both block,
+                // Deny's reason simply surfaces first). Placing it before any
+                // card is the point: an `Allow` rule, `Full` mode, an
+                // autonomous-office policy, or a user clicking Approve can
+                // never authorize a non-`ReadOnly` call in Plan mode — the
+                // call is refused here through the same blocked-reason
+                // mechanism as the safety/Deny refusals, so the model is told
+                // it is in Plan mode and the loop continues to a plan answer.
+                // `ask_user`/`save_api_key` never reach here: they keep their
+                // existing never-gate bypass above and both classify
+                // `ReadOnly`; CLI-engine bots never reach this pass at all.
+                if let Some(reason) = plan_mode_refusal(plan_mode, &tool_call.name, tool_risk) {
+                    let _ = self
+                        .audit_logger
+                        .log_tool_call(
+                            bot.id,
+                            Some(run.id),
+                            Some(run.thread_id),
+                            &format!("tool_blocked:{}", tool_call.name),
+                            serde_json::json!({
+                                "reason": reason,
+                                "arguments": tool_call.arguments,
+                            }),
+                        )
+                        .await;
+                    decisions.push(false);
+                    blocked.push(Some(reason));
+                    critical_calls.push(None);
+                    task_previews.push(task_preview);
+                    autonomous_calls.push(autonomous);
+                    continue;
+                }
                 blocked.push(None);
                 critical_calls.push(critical_reason);
                 task_previews.push(task_preview);
@@ -20384,6 +20511,177 @@ mod approval_ladder_tests {
         drop(db);
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_file(&marker);
+    }
+
+    // ── Plan mode ────────────────────────────────────────────────────────
+
+    #[test]
+    fn plan_mode_refusal_blocks_non_readonly_and_delegate_only() {
+        // Read-only calls run; Low and High calls are refused.
+        assert!(plan_mode_refusal(true, "file_read", SkillRisk::ReadOnly).is_none());
+        assert!(plan_mode_refusal(true, "code_search", SkillRisk::ReadOnly).is_none());
+        for (tool, risk) in [
+            ("file_write", SkillRisk::High),
+            ("shell_exec", SkillRisk::High),
+            ("shell_exec", SkillRisk::Low),
+            ("memory_save", SkillRisk::Low),
+        ] {
+            let reason = plan_mode_refusal(true, tool, risk)
+                .unwrap_or_else(|| panic!("{tool} ({risk:?}) must be refused in Plan mode"));
+            assert!(reason.contains("Plan mode"), "{reason}");
+            assert!(reason.contains("read-only"), "{reason}");
+            assert!(reason.contains(tool), "{reason}");
+            assert!(reason.contains("refused before execution"), "{reason}");
+            assert!(
+                reason.contains("plan/recommendation instead of acting"),
+                "{reason}"
+            );
+        }
+        // Delegate is blocked explicitly, even if its resolved risk were
+        // ever downgraded: delegation would escape this bot's read-only limit.
+        let delegate = plan_mode_refusal(true, "delegate", SkillRisk::ReadOnly)
+            .expect("delegate must be blocked in Plan mode");
+        assert!(delegate.contains("delegate"), "{delegate}");
+        assert!(delegate.contains("Plan mode"), "{delegate}");
+        // Off is off: a non-Plan bot is unaffected by the gate.
+        assert!(plan_mode_refusal(false, "file_write", SkillRisk::High).is_none());
+        assert!(plan_mode_refusal(false, "delegate", SkillRisk::High).is_none());
+        // The instruction block tells the model the same story up front.
+        assert!(PLAN_MODE_PROMPT.contains("Plan mode"));
+        assert!(PLAN_MODE_PROMPT.contains("read-only"));
+    }
+
+    async fn plan_seed(
+        plan_mode: bool,
+        working_dir: &std::path::Path,
+    ) -> (
+        ravenbot_db::Database,
+        std::path::PathBuf,
+        ravenbot_core::Bot,
+        ravenbot_core::Thread,
+    ) {
+        redirect_data_root_to_temp();
+        let db_path = std::env::temp_dir().join(format!("ravenbot-plan-{}.db", Uuid::new_v4()));
+        let db = ravenbot_db::Database::new(&db_path).await.expect("temp db");
+        let mut bot = ravenbot_core::Bot::new("Plan Mode", "plan mode test");
+        // Ask mode on purpose: a High-risk call would normally park for a
+        // card (which `permission_execute` auto-allows). Plan mode must
+        // refuse it before any card exists.
+        bot.approval_mode = ApprovalMode::Ask;
+        bot.config.plan_mode = plan_mode;
+        bot.config.working_folder = Some(working_dir.display().to_string());
+        bot.skills = vec!["file_read".to_string(), "file_write".to_string()];
+        bot.permissions = vec![ravenbot_core::Permission::FileSystem {
+            paths: vec!["/".to_string()],
+        }];
+        ravenbot_db::queries::BotQueries::insert(db.pool(), &bot)
+            .await
+            .expect("insert bot");
+        let thread = ravenbot_core::Thread::new(bot.id, "plan thread");
+        ravenbot_db::queries::ThreadQueries::create(db.pool(), &thread)
+            .await
+            .expect("insert thread");
+        ravenbot_db::queries::MessageQueries::insert(
+            db.pool(),
+            &ravenbot_core::Message::user(thread.id, "update note.txt with the new plan"),
+        )
+        .await
+        .expect("insert message");
+        (db, db_path, bot, thread)
+    }
+
+    #[tokio::test]
+    async fn plan_mode_blocks_file_write_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("ravenbot-plan-write-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("plan workspace");
+        let note = dir.join("note.txt");
+        std::fs::write(&note, "original\n").expect("seed note");
+        let (db, db_path, bot, thread) = plan_seed(true, &dir).await;
+        let script = vec![
+            permission_response(
+                None,
+                vec![permission_tool_call(
+                    "file_write",
+                    serde_json::json!({"path": "note.txt", "content": "hacked\n"}),
+                    "call-plan-write",
+                )],
+            ),
+            permission_response(
+                Some("Plan: I would rewrite note.txt, but did not act."),
+                Vec::new(),
+            ),
+        ];
+        let (run, seen) = permission_execute(&db, &bot, &thread, script).await;
+        assert!(
+            matches!(run.outcome, Some(ravenbot_core::RunOutcome::Success { .. })),
+            "a Plan-refused call still lets the run finish with a plan: {:?}",
+            run.outcome
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).expect("note still readable"),
+            "original\n",
+            "the refused file_write must not change the file"
+        );
+        assert_eq!(
+            permission_approval_count(&db).await,
+            0,
+            "Plan mode refuses before any approval card can authorize the write"
+        );
+        assert!(
+            seen.contains("`file_write` was refused before execution"),
+            "the model must receive the Plan-mode refusal, saw: {seen}"
+        );
+        assert!(
+            seen.contains("Plan mode (read-only"),
+            "the system prompt must carry the Plan-mode block, saw: {seen}"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_allows_file_read_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("ravenbot-plan-read-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("plan workspace");
+        let note = dir.join("note.txt");
+        std::fs::write(&note, "original plan content\n").expect("seed note");
+        let (db, db_path, bot, thread) = plan_seed(true, &dir).await;
+        let script = vec![
+            permission_response(
+                None,
+                vec![permission_tool_call(
+                    "file_read",
+                    serde_json::json!({"path": "note.txt"}),
+                    "call-plan-read",
+                )],
+            ),
+            permission_response(
+                Some("Plan based on the file I read; nothing was changed."),
+                Vec::new(),
+            ),
+        ];
+        let (_run, seen) = permission_execute(&db, &bot, &thread, script).await;
+        assert!(
+            seen.contains("original plan content"),
+            "a ReadOnly call runs in Plan mode and its result reaches the model, saw: {seen}"
+        );
+        assert!(
+            !seen.contains("`file_read` was refused before execution"),
+            "a ReadOnly call must not be Plan-refused, saw: {seen}"
+        );
+        assert_eq!(
+            permission_approval_count(&db).await,
+            0,
+            "a ReadOnly call needs no card"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).expect("note still readable"),
+            "original plan content\n"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

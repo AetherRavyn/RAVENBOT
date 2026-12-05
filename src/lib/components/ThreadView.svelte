@@ -689,6 +689,15 @@
   let showMoreMenu = $state(false);
   let forkBusy = $state(false);
   let exportBusy = $state(false);
+  // Thread rewind: remove every message after the chosen one (and optionally
+  // revert the file-change runs those messages made). `rewindRevertFiles`
+  // defaults OFF — reverting files is the destructive half and must be opted
+  // into explicitly per rewind.
+  let rewindTarget = $state<any | null>(null);
+  let rewindRevertFiles = $state(false);
+  let rewindBusy = $state(false);
+  let rewindError = $state("");
+  let rewindDialogEl = $state<HTMLElement | null>(null);
   let showRoutines = $state(false);
   let showSync = $state(false);
   let showComputer = $state(false);
@@ -1532,6 +1541,73 @@
     if (!worktreeReview) return;
     void tick().then(() => worktreeReviewEl?.focus());
   });
+
+  $effect(() => {
+    if (!rewindTarget) return;
+    void tick().then(() => rewindDialogEl?.focus());
+  });
+
+  function openRewind(message: any) {
+    if (rewindBusy || !isPersistedMessageId(message?.id)) return;
+    rewindError = "";
+    rewindRevertFiles = false;
+    rewindTarget = message;
+  }
+
+  function closeRewind() {
+    if (rewindBusy) return;
+    rewindTarget = null;
+    rewindError = "";
+  }
+
+  /** A count off the wire, or null when the backend sent none we can read. */
+  function rewindCount(value: unknown): number | null {
+    const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+  }
+
+  async function confirmRewind() {
+    const target = rewindTarget;
+    const threadId = selectedThreadId;
+    if (!target || !threadId || rewindBusy) return;
+    rewindBusy = true;
+    rewindError = "";
+    const revertFiles = rewindRevertFiles;
+    // Backend contract (assumed, read defensively): `rewind_thread` returns
+    // `{messages_removed, files_reverted_runs}` in snake_case. CamelCase
+    // spellings are accepted too, and a missing count is reported as missing
+    // rather than guessed.
+    let result: any;
+    try {
+      result = await invoke("rewind_thread", {
+        threadId,
+        upToMessageId: target.id,
+        revertFiles,
+      });
+    } catch (e) {
+      rewindBusy = false;
+      rewindError = t("thread.rewindFailed", { error: String(e) });
+      notify(rewindError, "error");
+      return;
+    }
+    rewindBusy = false;
+    rewindTarget = null;
+    const removed = rewindCount(
+      result?.messages_removed ?? result?.messagesRemoved ?? result?.removedMessages ?? result?.removed_count,
+    );
+    const filesReverted = rewindCount(
+      result?.files_reverted_runs ?? result?.filesRevertedRuns ?? result?.files_reverted ?? result?.reverted_runs,
+    );
+    const parts: string[] = [];
+    if (removed !== null) {
+      parts.push(t(removed === 1 ? "thread.rewindRemovedOne" : "thread.rewindRemovedMany", { count: removed }));
+    }
+    if (revertFiles && filesReverted !== null) {
+      parts.push(t(filesReverted === 1 ? "thread.rewindFilesOne" : "thread.rewindFilesMany", { count: filesReverted }));
+    }
+    notify(parts.length ? parts.join(" ") : t("thread.rewindDone"), "success");
+    await loadMessages(threadId);
+  }
 
   async function loadThreadGoal(threadId: string | null) {
     if (!threadId) {
@@ -3167,6 +3243,9 @@
               onReply={isPersistedMessageId(message.id)
                 ? () => startReply(message)
                 : undefined}
+              onRewind={isPersistedMessageId(message.id) && !isModelError && !sending && !regenerating && !rewindBusy
+                ? () => openRewind(message)
+                : undefined}
               onJumpToReply={jumpToMessage}
               reactions={Array.isArray(message.reactions) ? message.reactions : []}
               onReact={isPersistedMessageId(message.id)
@@ -4095,5 +4174,82 @@
     onStateChange={(next) => (backdropState = next)}
     onClose={() => (backdropOpen = false)}
   />
+{/if}
+
+<!-- Rewind confirm: remove later messages, optionally revert their file runs -->
+{#if rewindTarget}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="fixed inset-0 z-50 bg-[var(--scrim)] flex items-center justify-center p-4 animate-in fade-in"
+    onclick={closeRewind}
+  >
+    <div
+      class="modal-panel w-full max-w-md p-5 space-y-3"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="thread-rewind-title"
+      tabindex="-1"
+      bind:this={rewindDialogEl}
+      onclick={(event) => event.stopPropagation()}
+      onkeydown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closeRewind();
+        }
+      }}
+    >
+      <div class="flex items-start justify-between gap-3 border-b border-[var(--hairline)] pb-2">
+        <h2 id="thread-rewind-title" class="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+          <History class="size-4 text-[var(--brand-text)]" />
+          {t("thread.rewindTitle")}
+        </h2>
+        <button
+          type="button"
+          class="size-6 rounded-md hover:bg-[var(--surface-3)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] flex items-center justify-center cursor-pointer text-xs font-mono shrink-0"
+          onclick={closeRewind}
+          disabled={rewindBusy}
+          aria-label={t("ui.close")}
+        >
+          ✕
+        </button>
+      </div>
+
+      <p class="text-xs leading-relaxed text-[var(--text-secondary)]" role="alert">
+        {t("thread.rewindWarning")}
+      </p>
+
+      <label class="flex items-start gap-2 text-xs text-[var(--text-secondary)] cursor-pointer rounded-lg border border-[var(--hairline)] bg-[var(--surface-2)] px-3 py-2">
+        <input
+          type="checkbox"
+          bind:checked={rewindRevertFiles}
+          disabled={rewindBusy}
+          class="mt-0.5 accent-[var(--brand)]"
+        />
+        <span>
+          {t("thread.rewindRevertFiles")}
+          <span class="block text-[11px] text-[var(--text-muted)] mt-0.5">
+            {t("thread.rewindRevertFilesHint")}
+          </span>
+        </span>
+      </label>
+
+      {#if rewindError}
+        <p class="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-[11px] text-[var(--danger)] whitespace-pre-wrap" role="alert">
+          {rewindError}
+        </p>
+      {/if}
+
+      <div class="flex items-center justify-end gap-2 border-t border-[var(--hairline)] pt-3">
+        <Button size="sm" variant="ghost" disabled={rewindBusy} onclick={closeRewind}>
+          {t("ui.cancel")}
+        </Button>
+        <Button size="sm" variant="destructive" disabled={rewindBusy} onclick={() => void confirmRewind()}>
+          {#if rewindBusy}<Loader2 class="size-3.5 animate-spin" />{/if}
+          {t("thread.rewindConfirm")}
+        </Button>
+      </div>
+    </div>
+  </div>
 {/if}
 

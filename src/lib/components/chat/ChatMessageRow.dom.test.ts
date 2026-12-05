@@ -96,6 +96,24 @@ describe("ChatMessageRow", () => {
     expect(onReply).toHaveBeenCalledTimes(1);
   });
 
+  it("offers rewind from the row action and reports the click", async () => {
+    const onRewind = vi.fn();
+    const { getByLabelText } = render(ChatMessageRow, {
+      props: { isUser: false, text: "Ready.", onRewind },
+    });
+
+    await fireEvent.click(getByLabelText("Rewind to here"));
+    expect(onRewind).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the rewind action when no handler is supplied", () => {
+    const { queryByLabelText } = render(ChatMessageRow, {
+      props: { isUser: true, text: "Send it." },
+    });
+
+    expect(queryByLabelText("Rewind to here")).toBeNull();
+  });
+
   it("collapses a very long agent report until the reader expands it", async () => {
     const text = `${"A long finding with detail. ".repeat(160)}\n\nFinal line.`;
     const { container, getByText, queryByText } = render(ChatMessageRow, {

@@ -42,6 +42,12 @@ const VIEWER_DENY: &[&str] = &[
 ];
 
 /// Operator-only actions: running and steering work inside the workspace.
+///
+/// Owner-only *by omission* (the fail-closed default below): the
+/// file-reverting commands `revert_run_files` / `revert_file_change` and
+/// `rewind_thread`, which can delete messages, runs and files. Listing
+/// them here would grant them to operators, so they stay absent;
+/// `rewind_thread` additionally checks `ensure_owner` in its command.
 const OPERATOR_EXTRA: &[&str] = &[
     "get_model_catalog",
     "get_configured_providers",
@@ -483,6 +489,20 @@ mod tests {
             assert!(!role_allows("unknown", command), "{command}");
         }
         assert!(role_allows("operator", "create_thread"));
+    }
+
+    #[test]
+    fn thread_rewind_is_owner_only_like_run_file_revert() {
+        // A rewind truncates the transcript and can revert/delete files,
+        // so it sits with `revert_run_files` on the owner side of the
+        // boundary — deliberately absent from OPERATOR_EXTRA even though
+        // `delete_thread` is an operator action.
+        assert!(role_allows("owner", "rewind_thread"));
+        assert!(!role_allows("operator", "rewind_thread"));
+        assert!(!role_allows("viewer", "rewind_thread"));
+        assert!(!role_allows("unknown", "rewind_thread"));
+        assert!(role_allows("owner", "revert_run_files"));
+        assert!(!role_allows("operator", "revert_run_files"));
     }
 
     #[test]

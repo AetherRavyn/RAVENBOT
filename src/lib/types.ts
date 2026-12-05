@@ -53,6 +53,8 @@ export interface BotConfig {
   hosted_web_search?: boolean;
   /** Allow this agent to control the host computer (mouse/keyboard). */
   host_control: boolean;
+  /** Plan mode: read-only — mutating tools are refused, the model only plans. */
+  plan_mode?: boolean;
   /** Project folder this agent works in (null = inherit office/channel). */
   working_folder: string | null;
   /** Job-library template this agent was installed from, if any. */
